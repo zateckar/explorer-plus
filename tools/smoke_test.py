@@ -267,6 +267,35 @@ def copy_as_path_by_key():
     return ok
 check('compact menu access key runs the verb', any(copy_as_path_by_key() for _ in range(3)), clipboard_text())
 app.close_menus()
+
+# A PC whose security software checks every registry access builds a menu slowly: the compact
+# menu doesn't wait for it (a window of its own, each menu built 1.5 s late)
+os.environ.update(EXPLORERPLUS_TEST='1', EXPLORERPLUS_MENU_DELAY='1500')
+slow = App(exe, data, settings=os.path.join(work, 'slowmenu.ini'))
+del os.environ['EXPLORERPLUS_MENU_DELAY'], os.environ['EXPLORERPLUS_TEST']
+time.sleep(2)
+slow.select_name('a.txt')
+t0 = time.time()
+fly = slow.open_context_flyout()
+shown_after = time.time() - t0
+first = slow.flyout_entries(fly) if fly else []
+check('slow PC: the compact menu shows before its menu is built',
+      bool(fly) and shown_after < 1.2 and 'Open' not in first and 'Show more options' in first, (shown_after, first))
+check('slow PC: ... and takes its entries when they come',
+      bool(fly) and wait_for(lambda: 'Open' in slow.flyout_entries(fly), 5), slow.flyout_entries(fly) if fly else [])
+slow.close_menus()
+time.sleep(2)                                         # (the dismissed menu's build out of the way)
+slow.select_name('b.txt')
+fly = slow.open_context_flyout()
+entries = slow.flyout_entries(fly) if fly else []
+check('slow PC: the next .txt menu shows the remembered entries at once', 'Open' in entries, entries)
+if fly:
+    u.PostMessageW(fly, 0x0102, ord('a'), 0)          # WM_CHAR: Copy as path, before the menu is built
+want_b = '"%s"' % os.path.join(data, 'b.txt')
+check('slow PC: an entry chosen early runs once the menu is built',
+      bool(fly) and wait_for(lambda: clipboard_text() == want_b, 6), clipboard_text())
+slow.close_menus()
+slow.close()
 # a real click on another file while the compact menu is open closes the menu and
 # selects that file: one click, not one to close the menu and another to select
 u.WindowFromPoint.argtypes = [W.POINT]

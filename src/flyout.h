@@ -1,5 +1,6 @@
 #pragma once
 #include "appstate.h"
+#include <functional>
 
 // Win11-style context menu ("flyout"): a rounded popup with an optional row of icon
 // buttons (Cut, Copy, Rename, Share, Delete) above a list of entries. Submenus open as
@@ -26,9 +27,16 @@ struct FlyButton {
     bool disabled = false;
 };
 
+// Contents that come later: once `ready` (an event) is set, `fill` gives the open menu its
+// final row and entries (returning false keeps what it shows).
+struct FlyUpdate {
+    HANDLE ready = nullptr;
+    std::function<bool(std::vector<FlyButton>& row, std::vector<FlyEntry>& entries)> fill;
+};
+
 // Shows the menu at `pt` (screen) and returns the chosen id (an entry's, a button's or
 // one picked in a submenu), 0 when dismissed.
 UINT flyout_track(HWND owner, POINT pt, const std::vector<FlyButton>& row,
-                  const std::vector<FlyEntry>& entries);
+                  const std::vector<FlyEntry>& entries, const FlyUpdate* update = nullptr);
 
 HWND flyout_window();               // the open flyout, or nullptr (tests, diagnostics)

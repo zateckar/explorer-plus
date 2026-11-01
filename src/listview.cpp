@@ -797,6 +797,7 @@ LRESULT list_notify(HWND, WPARAM, LPARAM lp) {
             // real right-click: open at the cursor. Keyboard requests arrive as
             // WM_CONTEXTMENU(-1,-1) instead, handled in main.cpp.
             POINT pt; GetCursorPos(&pt);
+            perf_event("list.rclick");      // (the menu's events follow: how long it took to show)
             list_context_menu(pt);
             return TRUE;    // handled: suppress the follow-up WM_CONTEXTMENU
         }

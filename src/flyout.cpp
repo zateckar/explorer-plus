@@ -21,13 +21,15 @@ struct Fly {
     std::vector<RECT> btnRects, entryRects;
     int hotBtn = -1, hotEntry = -1;
     UINT result = 0;
-    bool done = false, inSub = false;
+    bool done = false, inSub = false, painted = false;
     int subPending = -1;                  // submenu entry waiting for the hover delay
     int subOpen = -1;                     // entry whose submenu is open
     bool switchTo = false;                // the submenu was closed for another hovered entry
     UINT replayMsg = 0;                   // the press elsewhere that dismissed it (WM_xBUTTONDOWN)...
     POINT replayAt{};                     // ... and where (screen): handed on once closed
     POINT pointer{};                      // where the pointer was last seen (screen)
+    POINT at{};                           // where it was opened (screen)
+    HWND tip = nullptr;                   // the icon row's tooltips
 };
 
 // the pointer really moved (screen pt). Windows also sends mouse moves when a window
@@ -466,6 +468,7 @@ LRESULT CALLBACK fly_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_PAINT: {
             BufferedPaint bp(hwnd);
             paint(*f, bp.dc, bp.rc);
+            if (!f->painted) { f->painted = true; perf_event("flyout.painted"); }   // (what the user sees)
             return 0;
         }
         case WM_MOUSEMOVE: {
@@ -525,11 +528,91 @@ LRESULT CALLBACK fly_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+void set_content(Fly& f, const std::vector<FlyButton>& row, const std::vector<FlyEntry>& entries) {
+    f.row = row;
+    f.entries = entries;
+    f.keys.clear();
+    std::wstring names;                              // window text: the entries (accessibility, tests)
+    for (auto& e : f.entries) {
+        wchar_t key = 0;
+        if (e.kind != FlyEntry::Separator) e.text = strip_amp(e.text, &key);
+        f.keys.push_back(key);
+        names += (e.kind == FlyEntry::Separator ? std::wstring(L"-") : e.text) + L"\n";
+    }
+    SetWindowTextW(f.hwnd, names.c_str());
+}
+
+// sized to the contents, kept on the monitor: opens up / to the left of the point when needed
+void place(Fly& f, UINT swp) {
+    int w = 0, h = 0;
+    layout(f, &w, &h);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(MonitorFromPoint(f.at, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT wa = mi.rcWork;
+    int x = f.at.x + w > wa.right ? f.at.x - w : f.at.x;
+    int y = f.at.y + h > wa.bottom ? f.at.y - h : f.at.y;
+    x = std::clamp(x, (int)wa.left, max((int)wa.left, (int)wa.right - w));
+    y = std::clamp(y, (int)wa.top, max((int)wa.top, (int)wa.bottom - h));
+    SetWindowPos(f.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | swp);
+}
+
+// tooltips for the icon row ("Cut (Ctrl+X)"); destroyed with the flyout
+void make_tips(Fly& f) {
+    if (f.tip) DestroyWindow(f.tip);
+    f.tip = nullptr;
+    if (f.row.empty()) return;
+    f.tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
+                            WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, f.hwnd, nullptr, g_hinst, nullptr);
+    for (size_t i = 0; i < f.row.size(); ++i) {
+        TTTOOLINFOW ti{ sizeof(ti) };
+        ti.uFlags = TTF_SUBCLASS;
+        ti.hwnd = f.hwnd;
+        ti.uId = i;
+        ti.rect = f.btnRects[i];
+        ti.lpszText = const_cast<wchar_t*>(f.row[i].tip.c_str());
+        SendMessageW(f.tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+}
+
+// the final contents came: shown in place, the highlight kept (on what the pointer is over,
+// else on the same entry)
+void refresh(Fly& f, const FlyUpdate& up) {
+    std::vector<FlyButton> row;
+    std::vector<FlyEntry> entries;
+    if (!up.fill || !up.fill(row, entries)) return;
+    UINT hotBtn = f.hotBtn >= 0 ? f.row[f.hotBtn].id : 0;
+    UINT hotEntry = f.hotEntry >= 0 ? f.entries[f.hotEntry].id : 0;
+    KillTimer(f.hwnd, kTimerSub);
+    f.subPending = -1;
+    set_content(f, row, entries);
+    place(f, 0);
+    make_tips(f);
+    int b = -1, e = -1;
+    POINT cur;
+    RECT rc;
+    GetCursorPos(&cur);
+    ScreenToClient(f.hwnd, &cur);
+    GetClientRect(f.hwnd, &rc);
+    if (PtInRect(&rc, cur)) {
+        hit(f, cur, &b, &e);
+    } else {
+        for (size_t i = 0; i < f.row.size() && hotBtn; ++i)
+            if (f.row[i].id == hotBtn) b = (int)i;
+        for (size_t i = 0; i < f.entries.size() && hotEntry && b < 0; ++i)
+            if (f.entries[i].id == hotEntry && selectable(f.entries[i])) { e = (int)i; break; }
+    }
+    f.hotBtn = f.hotEntry = -2;                      // (set_hot repaints and tells screen readers)
+    set_hot(f, b, e);
+    NotifyWinEvent(EVENT_OBJECT_REORDER, f.hwnd, OBJID_CLIENT, CHILDID_SELF);
+    perf_event("flyout.filled", -1, (long long)f.entries.size());
+}
+
 }  // namespace
 
 HWND flyout_window() { return s_fly ? s_fly->hwnd : nullptr; }
 
-UINT flyout_track(HWND owner, POINT pt, const std::vector<FlyButton>& row, const std::vector<FlyEntry>& entries) {
+UINT flyout_track(HWND owner, POINT pt, const std::vector<FlyButton>& row, const std::vector<FlyEntry>& entries,
+                  const FlyUpdate* update) {
     if (s_fly) return 0;                              // one at a time
     static bool reg = false;
     if (!reg) {
@@ -544,60 +627,42 @@ UINT flyout_track(HWND owner, POINT pt, const std::vector<FlyButton>& row, const
     }
     Fly f;
     f.owner = owner;
+    f.at = pt;
     GetCursorPos(&f.pointer);
-    f.row = row;
-    f.entries = entries;
-    std::wstring names;                              // window text: the entries (accessibility, tests)
-    for (auto& e : f.entries) {
-        wchar_t key = 0;
-        if (e.kind != FlyEntry::Separator) e.text = strip_amp(e.text, &key);
-        f.keys.push_back(key);
-        names += (e.kind == FlyEntry::Separator ? std::wstring(L"-") : e.text) + L"\n";
-    }
     f.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"ExplorerPlusFlyout",
-                             names.c_str(), WS_POPUP, 0, 0, 10, 10, owner, nullptr, g_hinst, nullptr);
+                             nullptr, WS_POPUP, 0, 0, 10, 10, owner, nullptr, g_hinst, nullptr);
     if (!f.hwnd) return 0;
     s_fly = &f;
-    int w = 0, h = 0;
-    layout(f, &w, &h);
-    // keep it on the monitor: open up / to the left of the point when needed
-    MONITORINFO mi{ sizeof(mi) };
-    GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT wa = mi.rcWork;
-    int x = pt.x + w > wa.right ? pt.x - w : pt.x;
-    int y = pt.y + h > wa.bottom ? pt.y - h : pt.y;
-    x = std::clamp(x, (int)wa.left, max((int)wa.left, (int)wa.right - w));
-    y = std::clamp(y, (int)wa.top, max((int)wa.top, (int)wa.bottom - h));
+    set_content(f, row, entries);
     // Win11 rounding and border
     DWORD round = 2;                                  // DWMWCP_ROUND
     DwmSetWindowAttribute(f.hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &round, sizeof(round));
     COLORREF border = menu_border();
     DwmSetWindowAttribute(f.hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
-    SetWindowPos(f.hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    place(f, SWP_SHOWWINDOW);
     NotifyWinEvent(EVENT_SYSTEM_MENUPOPUPSTART, f.hwnd, OBJID_CLIENT, CHILDID_SELF);
     perf_event("flyout.shown", -1, (long long)f.entries.size());
-    // tooltips for the icon row ("Cut (Ctrl+X)"); destroyed with the flyout
-    if (!f.row.empty()) {
-        HWND tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE, TOOLTIPS_CLASSW, nullptr,
-                                   WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, f.hwnd, nullptr, g_hinst, nullptr);
-        for (size_t i = 0; i < f.row.size(); ++i) {
-            TTTOOLINFOW ti{ sizeof(ti) };
-            ti.uFlags = TTF_SUBCLASS;
-            ti.hwnd = f.hwnd;
-            ti.uId = i;
-            ti.rect = f.btnRects[i];
-            ti.lpszText = const_cast<wchar_t*>(f.row[i].tip.c_str());
-            SendMessageW(tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
-        }
-    }
+    make_tips(f);
     SetCapture(f.hwnd);
 
     HWND fgAtStart = GetForegroundWindow();
+    HANDLE pending = update && update->ready ? update->ready : nullptr;   // contents still to come
     MSG msg;
     while (!f.done) {
-        BOOL got = GetMessageW(&msg, nullptr, 0, 0);
-        if (got == 0) { PostQuitMessage((int)msg.wParam); break; }
-        if (got < 0) break;
+        if (pending) {
+            DWORD w = MsgWaitForMultipleObjectsEx(1, &pending, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (w == WAIT_OBJECT_0) {
+                pending = nullptr;
+                refresh(f, *update);
+                continue;
+            }
+            if (!PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) continue;
+            if (msg.message == WM_QUIT) { PostQuitMessage((int)msg.wParam); break; }
+        } else {
+            BOOL got = GetMessageW(&msg, nullptr, 0, 0);
+            if (got == 0) { PostQuitMessage((int)msg.wParam); break; }
+            if (got < 0) break;
+        }
         switch (msg.message) {
             case WM_KEYDOWN:
                 // letters become WM_CHAR (access keys); the keys handled here make none,

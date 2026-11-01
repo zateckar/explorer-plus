@@ -18,7 +18,10 @@
 #include "notepad.h"
 #include "sync_ui.h"
 #include <algorithm>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 
@@ -39,23 +42,32 @@ static const UINT kIdLast  = 0x7FFF;
 static IContextMenu2* s_cm2 = nullptr;
 static IContextMenu3* s_cm3 = nullptr;
 
-bool contextmenu_active() { return s_cm2 || s_cm3; }
+// an item menu built on the menu thread (below)
+static bool job_active();
+static bool job_menu_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result);
+
+bool contextmenu_active() { return s_cm2 || s_cm3 || job_active(); }
+
+static bool forward_menu_msg(IContextMenu3* cm3, IContextMenu2* cm2, UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
+    LRESULT r = 0;
+    if (cm3) {
+        if (SUCCEEDED(cm3->HandleMenuMsg2(msg, wp, lp, &r))) { *result = r; return true; }
+        return false;
+    }
+    if (!cm2 || msg == WM_MENUCHAR) return false;    // IContextMenu2 can't answer it
+    if (SUCCEEDED(cm2->HandleMenuMsg(msg, wp, lp))) {
+        *result = msg == WM_INITMENUPOPUP ? 0 : TRUE;
+        return true;
+    }
+    return false;
+}
 
 bool contextmenu_handle_menu_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     if (!contextmenu_active()) return false;
     // WM_DRAWITEM/WM_MEASUREITEM for controls (wParam != 0) are not menu messages
     if ((msg == WM_DRAWITEM || msg == WM_MEASUREITEM) && wp != 0) return false;
-    LRESULT r = 0;
-    if (s_cm3) {
-        if (SUCCEEDED(s_cm3->HandleMenuMsg2(msg, wp, lp, &r))) { *result = r; return true; }
-        return false;
-    }
-    if (msg == WM_MENUCHAR) return false;            // IContextMenu2 can't answer it
-    if (SUCCEEDED(s_cm2->HandleMenuMsg(msg, wp, lp))) {
-        *result = msg == WM_INITMENUPOPUP ? 0 : TRUE;
-        return true;
-    }
-    return false;
+    if (s_cm2 || s_cm3) return forward_menu_msg(s_cm3, s_cm2, msg, wp, lp, result);
+    return job_menu_msg(msg, wp, lp, result);
 }
 
 // RAII: publish the handler for message forwarding while its menu is up
@@ -205,8 +217,13 @@ static std::wstring verb_of(IContextMenu* cm, UINT id) {
 
 static bool key_down(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 
+// Ctrl / Shift as the window's thread sees them (GetKeyState is per thread)
+static DWORD key_mask() {
+    return (key_down(VK_CONTROL) ? CMIC_MASK_CONTROL_DOWN : 0) | (key_down(VK_SHIFT) ? CMIC_MASK_SHIFT_DOWN : 0);
+}
+
 static void invoke_id(HWND hwnd, IContextMenu* cm, UINT id, POINT pt, PCIDLIST_ABSOLUTE folder,
-                      bool async = true) {
+                      bool async = true, DWORD keys = key_mask()) {
     // a working directory only where the folder is one on disk (Home's "shell:::{...}" or
     // a search's "search-ms:..." would make a launched program fail to start)
     WCHAR dirBuf[MAX_PATH]{};
@@ -216,9 +233,7 @@ static void invoke_id(HWND hwnd, IContextMenu* cm, UINT id, POINT pt, PCIDLIST_A
 
     CMINVOKECOMMANDINFOEX ici{};
     ici.cbSize = sizeof(ici);
-    ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | (async ? CMIC_MASK_ASYNCOK : 0);
-    if (key_down(VK_CONTROL)) ici.fMask |= CMIC_MASK_CONTROL_DOWN;
-    if (key_down(VK_SHIFT))   ici.fMask |= CMIC_MASK_SHIFT_DOWN;
+    ici.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | (async ? CMIC_MASK_ASYNCOK : 0) | keys;
     ici.hwnd = hwnd;
     ici.lpVerb  = MAKEINTRESOURCEA(id - kIdFirst);
     ici.lpVerbW = MAKEINTRESOURCEW(id - kIdFirst);
@@ -240,8 +255,9 @@ static const UINT kFlyNotepad = 0x8008, kFlySyncNow = 0x8009, kFlySyncExclude = 
 struct ShellEntry {
     UINT id = 0;
     std::wstring verb, text;
-    HMENU sub = nullptr;
+    HMENU sub = nullptr;            // (none on a remembered entry: see MenuCache)
     HBITMAP bmp = nullptr;          // the item's bitmap, else its check-mark one (7-Zip's logo)
+    bool submenu = false;
     bool isDefault = false, disabled = false;
 };
 
@@ -266,6 +282,7 @@ static std::vector<ShellEntry> menu_entries(IContextMenu* cm, HMENU m, int from 
         e.id = mi.wID;
         e.text = text;
         e.sub = mi.hSubMenu;
+        e.submenu = e.sub != nullptr;
         if (!e.sub) e.verb = verb_of(cm, e.id);
         if (real_bitmap(mi.hbmpItem)) e.bmp = mi.hbmpItem;
         else if (real_bitmap(mi.hbmpUnchecked)) e.bmp = mi.hbmpUnchecked;
@@ -278,7 +295,7 @@ static std::vector<ShellEntry> menu_entries(IContextMenu* cm, HMENU m, int from 
 
 static const ShellEntry* find_verb(const std::vector<ShellEntry>& items, const wchar_t* verb) {
     for (auto& e : items)
-        if (!e.sub && lstrcmpiW(e.verb.c_str(), verb) == 0) return &e;
+        if (!e.submenu && lstrcmpiW(e.verb.c_str(), verb) == 0) return &e;
     return nullptr;
 }
 
@@ -305,7 +322,7 @@ static FlyEntry fly_item(UINT id, const std::wstring& text, wchar_t glyph, const
 
 static FlyEntry fly_from(const ShellEntry& e, wchar_t glyph, const wchar_t* accel = L"", bool appIcon = false) {
     FlyEntry f = fly_item(e.id, e.text, glyph, accel);
-    if (e.sub) { f.kind = FlyEntry::Submenu; f.sub = e.sub; }
+    if (e.submenu) { f.kind = FlyEntry::Submenu; f.sub = e.sub; }   // (no sub yet: opens once the menu is built)
     if (appIcon && e.bmp) { f.bitmap = e.bmp; f.glyph = 0; }   // an app's own icon
     else if (!glyph) f.bitmap = e.bmp;
     f.disabled = e.disabled;
@@ -380,7 +397,7 @@ static void fly_promoted(std::vector<FlyEntry>& list, const std::vector<ShellEnt
     }
     // Windows Terminal's "Open in Terminal" (folders, backgrounds) joins them, with its icon
     for (auto& e : items)
-        if (!e.sub && lower(e.verb).find(L"terminal") != std::wstring::npos &&
+        if (!e.submenu && lower(e.verb).find(L"terminal") != std::wstring::npos &&
             std::find(used.begin(), used.end(), &e) == used.end()) {
             list.push_back(fly_from(e, L'\xE756', L"", true));
             used.push_back(&e);
@@ -404,14 +421,22 @@ static void fly_app_verbs(std::vector<FlyEntry>& list, const std::vector<ShellEn
             list.push_back(fly_from(e, L'\xE7EF'));
 }
 
+// what the app adds to an item menu: `folder` (Open in new tab / window), `media` (Play...),
 // `picture`: one picture chosen (Edit picture); `text`: files (Edit in Explorer Plus);
 // `sync`: the sync entries (items inside a sync folder)
-static UINT item_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, bool folder, PlayerOffer media, bool picture,
-                        bool text, const SyncMenu& sync) {
-    double t0 = perf_now();
-    auto items = menu_entries(cm, m);
-    perf_event("menu.entries", perf_now() - t0, (long long)items.size());
-    std::vector<FlyButton> row;
+struct AppEntries {
+    bool folder = false, picture = false, text = false;
+    PlayerOffer media = PlayerOffer::None;
+    SyncMenu sync;
+};
+
+// The compact menu's row and entries, from the shell menu's `items`. Icons loaded for it
+// land in `icons` (caller frees).
+static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& app, std::vector<HICON>& icons,
+                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
+    bool folder = app.folder, picture = app.picture, text = app.text;
+    PlayerOffer media = app.media;
+    const SyncMenu& sync = app.sync;
     static const struct { const wchar_t* verb; wchar_t glyph; const wchar_t* tip; } kRow[] = {
         { L"cut", L'\xE8C6', L"Cut (Ctrl+X)" }, { L"copy", L'\xE8C8', L"Copy (Ctrl+C)" },
         { L"rename", L'\xE8AC', L"Rename (F2)" }, { L"Windows.ModernShare", L'\xE72D', L"Share" },
@@ -420,14 +445,12 @@ static UINT item_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, bool fol
     for (auto& b : kRow)
         if (auto e = find_verb(items, b.verb)) row.push_back({ e->id, b.glyph, b.tip, e->disabled });
 
-    std::vector<FlyEntry> list;
-    std::vector<HICON> icons;
     std::vector<const ShellEntry*> used;
     fly_promoted(list, items, icons, used);
     // (an item the user promoted is listed up there only)
     auto taken = [&](const ShellEntry* e) { return std::find(used.begin(), used.end(), e) != used.end(); };
     for (auto& e : items)
-        if (e.isDefault && !e.sub) {
+        if (e.isDefault && !e.submenu) {
             if (taken(&e)) break;
             list.push_back(fly_from(e, L'\xE8E5'));
             list.back().bold = true;
@@ -451,7 +474,7 @@ static UINT item_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, bool fol
     if (sync.exclude) list.push_back(fly_item(kFlySyncExclude, L"Exclude from sync", L'\xE8D8'));
     if (sync.include) list.push_back(fly_item(kFlySyncExclude, L"Include in sync", L'\xE895'));
     for (auto& e : items)
-        if (e.sub && plain_text(lower(e.text)).rfind(L"open with", 0) == 0) {
+        if (e.submenu && plain_text(lower(e.text)).rfind(L"open with", 0) == 0) {
             if (!taken(&e)) { list.push_back(fly_from(e, L'\xE7AC')); used.push_back(&e); }
             break;
         }
@@ -468,9 +491,6 @@ static UINT item_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, bool fol
         }
     fly_app_verbs(list, items, used);
     fly_finish(list);
-    UINT id = flyout_track(hwnd, pt, row, list);
-    for (HICON ic : icons) DestroyIcon(ic);
-    return id;
 }
 
 // The compact flyout first (`flyout` builds and tracks it); "Show more options",
@@ -520,29 +540,297 @@ static bool verb_keeps_files(const std::wstring& verb) {
     return false;
 }
 
+// ------------------------------------------------------------------
+// The menu thread. Building an item's menu (QueryContextMenu: the file type's verbs and
+// every shell extension's handler) reads the registry thousands of times: ~4,800 calls for
+// one file's menu. Where security software checks each registry access that takes long, and
+// on the window's thread it froze the window and held the menu back. So the menu is built on
+// a thread of its own while the compact menu shows (with the entries the same kind of
+// selection had last time) and takes the real ones when they come. The shell's menu is that
+// thread's COM object: everything that touches it runs there.
+// ------------------------------------------------------------------
+static const UINT kRunSent = WM_APP + 1, kRunPosted = WM_APP + 2;   // lp: std::function<void()>*
+static HWND s_menuWnd = nullptr;
+
+static LRESULT CALLBACK menu_thread_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == kRunSent) {
+        (*(std::function<void()>*)lp)();
+        return 0;
+    }
+    if (msg == kRunPosted) {
+        std::unique_ptr<std::function<void()>> fn((std::function<void()>*)lp);
+        (*fn)();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// the thread's window (the thread starts on first use); nullptr if it couldn't start
+static HWND menu_thread() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        HANDLE up = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!up) return;
+        std::thread([up] {
+            OleInit ole;                 // (the shell's Cut / Copy put a data object on the clipboard from here)
+            HWND wnd = nullptr;
+            if (ole.ok()) {
+                WNDCLASSW wc{};
+                wc.lpfnWndProc = menu_thread_proc;
+                wc.hInstance = g_hinst;
+                wc.lpszClassName = L"ExplorerPlusMenuThread";
+                RegisterClassW(&wc);
+                wnd = CreateWindowExW(0, wc.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, nullptr);
+            }
+            s_menuWnd = wnd;
+            SetEvent(up);
+            if (!wnd) return;
+            MSG m;
+            while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }).detach();
+        WaitForSingleObject(up, INFINITE);
+        CloseHandle(up);
+    });
+    return s_menuWnd;
+}
+
+// One item menu: built, tracked, invoked and let go of on the menu thread - or, `local`, on
+// the window's (search results: their items belong to the search's own folder object).
+struct MenuJob {
+    bool local = false;
+    HWND owner = nullptr;
+    PIDLIST_ABSOLUTE folder = nullptr;               // owned
+    std::vector<PITEMID_CHILD> items;                // owned
+    UINT flags = 0;
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);   // built (or failed)
+    // set before `ready`, read after it
+    HMENU menu = nullptr;                            // nullptr: there is no menu
+    std::vector<ShellEntry> entries;
+    // the menu thread's
+    com_ptr<IContextMenu> cm;
+    com_ptr<IContextMenu2> cm2;
+    com_ptr<IContextMenu3> cm3;
+    std::unique_ptr<QuietMenu> quiet;
+    ~MenuJob() {
+        if (menu) DestroyMenu(menu);
+        for (auto c : items) CoTaskMemFree(c);
+        CoTaskMemFree(folder);
+        if (ready) CloseHandle(ready);
+    }
+};
+
+// the item menu being shown: its menu messages go to the handler
+static std::shared_ptr<MenuJob> s_job;
+
+// on the menu's thread, waited for
+static void run_sent(MenuJob& j, std::function<void()> fn) {
+    if (j.local) fn();
+    else SendMessageW(s_menuWnd, kRunSent, 0, (LPARAM)&fn);
+}
+
+// on the menu's thread, in order, the caller going on
+static bool run_posted(MenuJob& j, std::function<void()> fn) {
+    if (j.local) { fn(); return true; }
+    auto* p = new std::function<void()>(std::move(fn));
+    if (PostMessageW(s_menuWnd, kRunPosted, 0, (LPARAM)p)) return true;
+    delete p;
+    return false;
+}
+
+static void build_menu(MenuJob& j, IShellFolder* parentHere = nullptr) {
+    double t0 = perf_now();
+    com_ptr<IShellFolder> parent;
+    if (parentHere) {
+        parentHere->AddRef();
+        parent.attach(parentHere);
+    } else {
+        bind_list(j.folder, IID_PPV_ARGS(parent.put()));
+    }
+    auto apidl = (PCUITEMID_CHILD_ARRAY)j.items.data();
+    UINT cidl = (UINT)j.items.size();
+    if (parent && SUCCEEDED(item_menu(j.owner, parent.get(), j.folder, apidl, cidl, j.cm)) && j.cm) {
+        perf_event("menu.create", perf_now() - t0);
+        j.quiet = std::make_unique<QuietMenu>(j.cm.get());
+        HMENU m = CreatePopupMenu();
+        HRESULT hr = E_OUTOFMEMORY;
+        t0 = perf_now();
+        if (m) {
+            MediaPropsOff fast(parent.get(), apidl, cidl);
+            hr = j.cm->QueryContextMenu(m, 0, kIdFirst, kIdLast, j.flags);
+        }
+        // (tests: EXPLORERPLUS_MENU_DELAY=<ms> makes this PC as slow as one that checks each registry access)
+        static const DWORD delay = [] {
+            WCHAR test[4]{}, v[16]{};
+            if (GetEnvironmentVariableW(L"EXPLORERPLUS_TEST", test, 4) != 1 || test[0] != L'1') return (DWORD)0;
+            return GetEnvironmentVariableW(L"EXPLORERPLUS_MENU_DELAY", v, 16) ? (DWORD)_wtoi(v) : 0;
+        }();
+        if (delay) Sleep(delay);
+        if (SUCCEEDED(hr)) {
+            perf_event("menu.query", perf_now() - t0, GetMenuItemCount(m));
+            t0 = perf_now();
+            j.entries = menu_entries(j.cm.get(), m);
+            if (perf_on()) {      // (which handlers a PC adds: "7-Zip|...|properties")
+                std::wstring verbs;
+                for (auto& e : j.entries) verbs += (e.verb.empty() ? plain_text(e.text) : e.verb) + L"|";
+                perf_event("menu.entries", perf_now() - t0, (long long)j.entries.size(), verbs.c_str());
+            }
+            if (FAILED(j.cm->QueryInterface(IID_PPV_ARGS(j.cm3.put()))) || !j.cm3)
+                j.cm->QueryInterface(IID_PPV_ARGS(j.cm2.put()));
+            j.menu = m;
+        } else if (m) {
+            DestroyMenu(m);
+        }
+    }
+    if (j.ready) SetEvent(j.ready);
+}
+
+static bool menu_built(const MenuJob& j) { return !j.ready || WaitForSingleObject(j.ready, 0) == WAIT_OBJECT_0; }
+
+// waits up to `ms` for the menu, answering messages sent meanwhile (the handlers on the menu
+// thread may send the window some)
+static bool wait_menu(MenuJob& j, DWORD ms) {
+    ULONGLONG end = GetTickCount64() + ms;
+    while (!menu_built(j)) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) return false;
+        if (MsgWaitForMultipleObjectsEx(1, &j.ready, (DWORD)(end - now), QS_SENDMESSAGE, 0) == WAIT_OBJECT_0 + 1) {
+            MSG m;
+            PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+    }
+    return true;
+}
+static const DWORD kWaitRemembered = 50;   // a menu built this soon shows complete (no entries change)...
+static const DWORD kWaitFirst = 250;       // ... else what the kind of selection had, or the app's entries
+static const DWORD kWaitChosen = 120000;   // an entry chosen before its menu was built
+
+static bool job_active() { return s_job != nullptr; }
+
+static bool job_menu_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
+    MenuJob& j = *s_job;
+    if (!menu_built(j) || !j.menu) return false;
+    bool done = false;
+    run_sent(j, [&] { done = forward_menu_msg(j.cm3.get(), j.cm2.get(), msg, wp, lp, result); });
+    return done;
+}
+
+static std::wstring job_verb(MenuJob& j, UINT id) {
+    for (auto& e : j.entries)
+        if (e.id == id && !e.submenu) return e.verb;
+    std::wstring verb;                               // (one from a submenu)
+    run_sent(j, [&] { if (j.cm) verb = verb_of(j.cm.get(), id); });
+    return verb;
+}
+
+// runs the menu's command `id` on the menu thread; `after` then runs on the window's
+static void invoke_job(const std::shared_ptr<MenuJob>& j, UINT id, POINT pt, PCIDLIST_ABSOLUTE folder,
+                       AsyncHandler after = nullptr) {
+    std::shared_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>> dir(folder ? pidl_clone(folder) : nullptr, [](PIDLIST_ABSOLUTE p) { CoTaskMemFree(p); });
+    DWORD keys = key_mask();
+    run_posted(*j, [j, id, pt, dir, keys, after] {
+        j->quiet.reset();                            // (a program it starts gets Windows' usual starting cursor)
+        if (j->cm) invoke_id(j->owner, j->cm.get(), id, pt, dir.get(), true, keys);
+        if (after) post_async(after, nullptr);
+    });
+}
+
+// the handler let go of on its thread, once the menu is done with (after a command it runs)
+struct JobScope {
+    std::shared_ptr<MenuJob> j;
+    ~JobScope() {
+        if (s_job == j) s_job.reset();
+        run_posted(*j, [j = j] { j->quiet.reset(); j->cm3.reset(); j->cm2.reset(); j->cm.reset(); });
+    }
+};
+
+// The entries each kind of selection had (its file types; one item or several; list or
+// tree): the next such menu shows them at once, until its own are built. The bitmaps are
+// copies (a handler's own go with its menu); a submenu has no handle (it opens once built).
+static std::map<std::wstring, std::vector<ShellEntry>> s_menuCache;
+
+static void free_entries(std::vector<ShellEntry>& v) {
+    for (auto& e : v)
+        if (e.bmp) DeleteObject(e.bmp);
+    v.clear();
+}
+
+static void remember_entries(const std::wstring& kind, const std::vector<ShellEntry>& entries) {
+    if (s_menuCache.size() >= 64 && !s_menuCache.count(kind)) {
+        for (auto& [k, v] : s_menuCache) free_entries(v);
+        s_menuCache.clear();
+    }
+    std::vector<ShellEntry> copy = entries;
+    for (auto& e : copy) {
+        e.id = 0;
+        e.sub = nullptr;
+        if (e.bmp) e.bmp = (HBITMAP)CopyImage(e.bmp, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    }
+    auto& slot = s_menuCache[kind];
+    free_entries(slot);
+    slot = std::move(copy);
+}
+
+static std::wstring selection_kind(IShellFolder* parent, PCUITEMID_CHILD_ARRAY apidl, UINT cidl, MenuSource src, UINT flags) {
+    std::vector<std::wstring> kinds;
+    for (UINT i = 0; i < cidl && kinds.size() < 32; ++i) {
+        SFGAOF a = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
+        if (FAILED(parent->GetAttributesOf(1, &apidl[i], &a))) a = 0;
+        std::wstring k;
+        if (!(a & SFGAO_FILESYSTEM)) k = L"?" + child_name(parent, apidl[i], SHGDN_INFOLDER | SHGDN_FORPARSING);  // (This PC, ...)
+        else if ((a & SFGAO_FOLDER) && !(a & SFGAO_STREAM)) k = L"<folder>";
+        else k = lower(PathFindExtensionW(child_name(parent, apidl[i], SHGDN_INFOLDER | SHGDN_FORPARSING).c_str()));
+        if (std::find(kinds.begin(), kinds.end(), k) == kinds.end()) kinds.push_back(k);
+    }
+    std::sort(kinds.begin(), kinds.end());
+    std::wstring s = (src == MenuSource::Tree ? L"tree " : L"list ") + std::to_wstring(flags) + (cidl > 1 ? L" many" : L" one");
+    for (auto& k : kinds) s += L"|" + k;
+    return s;
+}
+
+// The compact menu's shell entries carry ids of their own (an entry shown before its menu
+// was built has none there yet): kFlyShell + their index in what it shows.
+static const UINT kFlyShell = 0x8100, kFlyShellEnd = 0x8F00;
+
+static std::vector<ShellEntry> numbered(const std::vector<ShellEntry>& entries) {
+    std::vector<ShellEntry> out;
+    for (auto& e : entries) {
+        if (kFlyShell + out.size() >= kFlyShellEnd) break;
+        out.push_back(e);
+        out.back().id = kFlyShell + (UINT)(out.size() - 1);
+    }
+    return out;
+}
+
+// the built menu's id for an entry the compact menu showed (0: it has no such entry)
+static UINT built_id(const MenuJob& j, const ShellEntry& shown) {
+    for (auto& e : j.entries)
+        if (e.submenu == shown.submenu &&
+            (shown.verb.empty() ? e.verb.empty() && e.text == shown.text : lstrcmpiW(e.verb.c_str(), shown.verb.c_str()) == 0))
+            return e.id;
+    return 0;
+}
+
 static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE folderAbs,
                     PCUITEMID_CHILD_ARRAY apidl, UINT cidl, MenuSource src) {
-    com_ptr<IContextMenu> cm;
+    auto job = std::make_shared<MenuJob>();
+    job->owner = hwnd;
+    job->folder = pidl_clone(folderAbs);
+    for (UINT i = 0; i < cidl; ++i) job->items.push_back(pidl_clone_child(apidl[i]));
+    job->flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
+    bool classic = key_down(VK_SHIFT);               // Shift+right-click: the classic menu, its extended verbs too
+    if (classic) job->flags |= CMF_EXTENDED;
+    job->local = !job->ready || search_is_results(folderAbs) || !menu_thread();
+    JobScope scope{ job };
+    if (job->local) build_menu(*job, parent);
+    else if (!run_posted(*job, [job] { build_menu(*job); })) SetEvent(job->ready);
     double t0 = perf_now();
-    if (FAILED(item_menu(hwnd, parent, folderAbs, apidl, cidl, cm)) || !cm) return;
-    perf_event("menu.create", perf_now() - t0);
-    QuietMenu quiet(cm.get());
-    HMENU m = CreatePopupMenu();
-    if (!m) return;
-    UINT flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
-    if (key_down(VK_SHIFT)) flags |= CMF_EXTENDED;     // Shift+right-click verbs
-    t0 = perf_now();
-    HRESULT hr;
-    {
-        MediaPropsOff fast(parent, apidl, cidl);
-        hr = cm->QueryContextMenu(m, 0, kIdFirst, kIdLast, flags);
-    }
-    if (FAILED(hr)) { DestroyMenu(m); return; }
-    perf_event("menu.query", perf_now() - t0, GetMenuItemCount(m));
-    t0 = perf_now();
 
-    bool single = cidl == 1;
-    bool folder = single && is_plain_folder(parent, apidl[0]);
+    // (meanwhile) what the app adds
+    AppEntries app;
+    app.folder = cidl == 1 && is_plain_folder(parent, apidl[0]);
     // the folder itself; one found by a search at its real location (as double-click does)
     auto full = [&]() {
         PIDLIST_ABSOLUTE f = ILCombine(folderAbs, apidl[0]);
@@ -552,7 +840,6 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
     };
     // files (and folders) the media player plays: Play / Add to play queue
     std::vector<MediaItem> media;
-    PlayerOffer offer = PlayerOffer::None;
     if (src == MenuSource::List && cidl <= 1000) {
         for (UINT i = 0; i < cidl; ++i) {
             SFGAOF a = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
@@ -568,25 +855,63 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
             }
             CoTaskMemFree(f);
         }
-        offer = player_offer(media);
+        app.media = player_offer(media);
     }
     // (a picture: drawn on and written, by the picture editor)
-    bool picture = media.size() == 1 && cidl == 1 && !media[0].folder && image_file(media[0].path);
+    app.picture = media.size() == 1 && cidl == 1 && !media[0].folder && image_file(media[0].path);
     // (files, any type, as Notepad++ offers itself: each in a tab of the Notepad, which says so
     // of one that isn't text. Nothing read to find out: that took a disk read per menu.)
-    bool text = !media.empty() && media.size() == cidl && media.size() <= 100 &&
-                std::none_of(media.begin(), media.end(), [](const MediaItem& i) { return i.folder; });
+    app.text = !media.empty() && media.size() == cidl && media.size() <= 100 &&
+               std::none_of(media.begin(), media.end(), [](const MediaItem& i) { return i.folder; });
     std::vector<std::wstring> paths;
     std::vector<bool> dirs;
     for (auto& i : media) { paths.push_back(i.path); dirs.push_back(i.folder); }
-    SyncMenu sync = sync_menu_for(paths, dirs);
+    app.sync = sync_menu_for(paths, dirs);
+    std::wstring kind = selection_kind(parent, apidl, cidl, src, job->flags);
     perf_event("menu.checks", perf_now() - t0, (long long)cidl);
-    UINT id = track(hwnd, cm.get(), m, pt, [&] { return item_flyout(hwnd, cm.get(), m, pt, folder, offer, picture, text, sync); });
-    quiet.done();
+
+    s_job = job;
+    std::vector<ShellEntry> shown;                   // the shell entries the compact menu shows
+    std::vector<HICON> icons;
+    UINT id = 0;
+    if (!classic) {
+        auto known = s_menuCache.find(kind);
+        bool have = known != s_menuCache.end();
+        t0 = perf_now();
+        bool built = wait_menu(*job, have ? kWaitRemembered : kWaitFirst);
+        perf_event("menu.wait", perf_now() - t0, built ? 1 : have ? 2 : 0);
+        if (built && !job->menu) return;             // (no menu for these items)
+        shown = numbered(built ? job->entries : have ? known->second : std::vector<ShellEntry>{});
+        std::vector<FlyButton> row;
+        std::vector<FlyEntry> list;
+        item_flyout(shown, app, icons, row, list);
+        FlyUpdate later;
+        later.ready = job->ready;
+        later.fill = [&](std::vector<FlyButton>& r, std::vector<FlyEntry>& l) {
+            if (!job->menu) return false;
+            shown = numbered(job->entries);
+            item_flyout(shown, app, icons, r, l);
+            return true;
+        };
+        id = flyout_track(hwnd, pt, row, list, built ? nullptr : &later);
+        if (id >= kFlyShell && id < kFlyShell + shown.size()) {
+            ShellEntry chosen = shown[id - kFlyShell];
+            wait_menu(*job, kWaitChosen);
+            id = job->menu ? built_id(*job, chosen) : 0;
+        }
+    }
+    if (classic || id == kFlyMore) {
+        wait_menu(*job, kWaitChosen);
+        id = job->menu ? TrackPopupMenuEx(job->menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr) : 0;
+    }
+    for (HICON ic : icons) DestroyIcon(ic);
+    if (menu_built(*job) && job->menu) remember_entries(kind, job->entries);
+
+    bool folder = app.folder;
     if (id == kFlySyncNow) {
         sync_now_for(paths);
     } else if (id == kFlySyncExclude) {
-        sync_exclude(paths[0], sync.exclude);
+        sync_exclude(paths[0], app.sync.exclude);
     } else if (id == kFlySyncVersions) {
         sync_version_history(hwnd, paths[0]);
     } else if (id == kFlyNotepad) {
@@ -608,7 +933,7 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         navigation_open_new_window(f);
         CoTaskMemFree(f);
     } else if (id >= kIdFirst && id <= kIdLast) {
-        std::wstring verb = verb_of(cm.get(), id);
+        std::wstring verb = job_verb(*job, id);
         // verbs the app handles itself so they act inside this window
         if ((verb == L"open" || verb == L"explore") && folder) {
             PIDLIST_ABSOLUTE f = full();
@@ -645,12 +970,12 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
             // a verb may move, compress or open the file for writing: the preview handler
             // lets go of it first (it comes back with the next selection change)
             if (src == MenuSource::List && !verb_keeps_files(verb)) detailspane_release_files();
-            invoke_id(hwnd, cm.get(), id, pt, folderAbs);
             // Pin to / Unpin from Quick access changes the navigation pane
-            if (verb == L"pintohome" || verb == L"unpinfromhome") tree_reread_pins();
+            AsyncHandler after = nullptr;
+            if (verb == L"pintohome" || verb == L"unpinfromhome") after = [](void*) { tree_reread_pins(); };
+            invoke_job(job, id, pt, folderAbs, after);
         }
     }
-    DestroyMenu(m);
 }
 
 // ------------------------------------------------------------------
@@ -946,6 +1271,7 @@ static bool invoke_verb_with(HWND hwnd, IShellFolder* parent, PIDLIST_ABSOLUTE f
 // folder's built once on a thread here (this exe's, its folder's), the first one shown costs
 // about what any later one does: measured 107 ms down to 33 (a later one: 15 - 30).
 void contextmenu_warm_up() {
+    menu_thread();
     std::thread([] {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         Sleep(1000);                                // (after the window's first listing and icons)

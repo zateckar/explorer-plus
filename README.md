@@ -188,6 +188,7 @@ Environment variables (diagnostics and tests):
 | `EXPLORERPLUS_PERF=<log file>` | write timing events (startup, listings, paints, slow UI messages) |
 | `EXPLORERPLUS_TEST_REGISTRY=<key>` | tests: Default file manager writes under `HKCU\<key>`, where the shell never looks (needs no `EXPLORERPLUS_TEST`: it only keeps writes off the real keys) |
 | `EXPLORERPLUS_TEST=1` | tests: the test-only variables below count (without it they're ignored) |
+| `EXPLORERPLUS_MENU_DELAY=<ms>` | tests: each item menu takes this much longer to build (a PC whose security software checks every registry access) |
 | `EXPLORERPLUS_SYNC_KDF_KIB=<KiB>` | tests: a cheaper Argon2id for sync codes (only with `EXPLORERPLUS_SETTINGS`) |
 | `EXPLORERPLUS_SYNC_MANIFEST_GRACE=<s>` | tests: how long the storage and the manifest may disagree before it's reported |
 | `EXPLORERPLUS_SYNC_TRASH=1` | tests: sync keeps deleted files in its own folder, not the Recycle Bin |
