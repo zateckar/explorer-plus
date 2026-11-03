@@ -270,8 +270,13 @@ app.close_menus()
 
 # A PC whose security software checks every registry access builds a menu slowly: the compact
 # menu doesn't wait for it (a window of its own, each menu built 1.5 s late)
+# (file name extensions shown, as in settings.ini above: a fresh image hides them, and then
+# a.txt is listed as "a" and select_name can't find it)
+slow_ini = os.path.join(work, 'slowmenu.ini')
+with open(slow_ini, 'w', encoding='utf-16') as f:
+    f.write('[prefs]\nshowExtensions=1\n')
 os.environ.update(EXPLORERPLUS_TEST='1', EXPLORERPLUS_MENU_DELAY='1500')
-slow = App(exe, data, settings=os.path.join(work, 'slowmenu.ini'))
+slow = App(exe, data, settings=slow_ini)
 del os.environ['EXPLORERPLUS_MENU_DELAY'], os.environ['EXPLORERPLUS_TEST']
 time.sleep(2)
 slow.select_name('a.txt')
