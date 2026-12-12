@@ -65,10 +65,13 @@ File Explorer while starting in well under 100 ms.
   join) and case / Base64 / URL conversion; double-click marks a word everywhere. Files up
   to 64 MB open at once.
 - **Screenshots** (Alt+Q anywhere, or "…" ▸ Take a screenshot): a region or the whole screen,
-  copied to the clipboard and opened in the picture editor.
+  copied to the clipboard and opened in the picture editor. While the sync agent runs (see
+  Sync folders) it holds Alt+Q, so screenshots work with Explorer Plus closed too.
 - **Picture editor**: rectangles, ellipses, arrows, freehand strokes and text stay editable
   until saved. Press P and drag to draw freehand with the selected color and line width.
   Press A and drag from tail to tip to draw an arrow. Hold Shift to snap to 45° angles.
+  Press N and click to put numbered badges (1, 2, 3, …) in the selected color; drag to place
+  one, + / - change the selected badge's number, and the text size sets their size.
   The editor supports undo and redo and saves PNG, JPEG, BMP, GIF or TIFF.
 - **Sync folders** ("…" ▸ Sync folders...): keep folders the same on your PCs through an S3
   bucket, a Git repository (Azure DevOps too) or a shared folder, end-to-end encrypted. See
@@ -157,7 +160,8 @@ with the file selected. Without `--new-window`, a window already open takes the 
 shows a picture) in the player, as the registered file types do. `explorer-plus.exe --notepad
 [file]` opens the Notepad (with the file in a tab); a Notepad already open takes it.
 `explorer-plus.exe --sync` runs the sync agent; `--sync-folders` opens the Sync folders
-window alone; `--sync-cli <request> [key=value ...]` talks to the agent (scripts, tests).
+window alone; `--sync-cli <request> [key=value ...]` talks to the agent (scripts, tests);
+`--screenshot` opens the region picker alone (the agent starts it for Alt+Q).
 
 ## Settings
 

@@ -13,6 +13,15 @@ const UINT_PTR TIMER_RETRY = 1, TIMER_DELAY = 2;
 const int kHotkey = 1;
 HWND s_msg = nullptr;                   // owns the hotkey and the timers
 bool s_hotkey = false;
+bool s_wantHotkey = false;              // (screenshot_init: Alt+Q is to be had here)
+
+// Explorer Plus's windows for Alt+Q, and the sync agent's (one per process, message-only)
+const wchar_t kAppClass[] = L"ExplorerPlusScreenshotMsg";
+const wchar_t kAgentClass[] = L"ExplorerPlusScreenshotAgent";
+// the agent to Explorer Plus: let go of Alt+Q (taken back once the agent ends); take a
+// screenshot now (Alt+Q pressed: replies 1)
+UINT msg_release() { static UINT m = RegisterWindowMessageW(L"ExplorerPlus.Screenshot.Release"); return m; }
+UINT msg_take() { static UINT m = RegisterWindowMessageW(L"ExplorerPlus.Screenshot.Take"); return m; }
 
 // the region picker: the screen as it was, dimmed, the region chosen bright
 struct Picker {
@@ -118,7 +127,8 @@ void paint(Picker& p) {
     EndPaint(p.wnd, &ps);
 }
 
-void close_picker() {
+// `ended`: nothing follows it (cancelled): a `--screenshot` process with no editor ends
+void close_picker(bool ended = true) {
     Picker* p = s_pick;
     if (!p) return;
     s_pick = nullptr;
@@ -133,6 +143,7 @@ void close_picker() {
     if (p->dimBmp) DeleteObject(p->dimBmp);
     if (p->font) DeleteObject(p->font);
     delete p;
+    if (ended) app_window_closed();
 }
 
 // `r` (client coordinates) to the picture editor
@@ -150,13 +161,14 @@ void finish(RECT r) {
             for (int x = 0; x < w; ++x) dst[x] = src[x] | 0xFF000000u;     // (opaque)
         }
     }
-    close_picker();
-    if (px.empty()) return;
+    close_picker(false);
+    if (px.empty()) { app_window_closed(); return; }
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t name[64];
     swprintf_s(name, L"Screenshot %04u-%02u-%02u %02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     imageedit_open_pixels(std::move(px), w, h, name);
+    app_window_closed();                        // (the editor couldn't open: nothing keeps a --screenshot process)
 }
 
 RECT monitor_at(POINT pt) {
@@ -301,8 +313,9 @@ bool try_hotkey() {
 // it. Said once (it used to go unnoticed: Alt+Q simply did nothing here).
 void hotkey_taken_elsewhere(HWND self) {
     if (settings_pref(L"screenshotHotkeyTaken", 0)) return;
-    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, L"ExplorerPlusScreenshotMsg", nullptr));)
+    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));)
         if (w != self) return;                  // (one of ours: it's taken over when that one ends)
+    if (FindWindowExW(HWND_MESSAGE, nullptr, kAgentClass, nullptr)) return;     // (the sync agent's)
     HWND owner = g_main;
     if (!owner || !IsWindowVisible(owner)) return;      // (the file manager's window says it, not the player alone)
     settings_set_pref(L"screenshotHotkeyTaken", 1);
@@ -314,6 +327,16 @@ void hotkey_taken_elsewhere(HWND self) {
 
 LRESULT CALLBACK msg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     static int retries = 0;
+    if (msg && msg == msg_release()) {          // (the sync agent takes Alt+Q over)
+        if (s_hotkey) UnregisterHotKey(h, kHotkey);
+        s_hotkey = false;
+        if (s_wantHotkey) SetTimer(h, TIMER_RETRY, 5000, nullptr);
+        return 1;
+    }
+    if (msg && msg == msg_take()) {             // (Alt+Q, pressed for the sync agent)
+        SetTimer(h, TIMER_DELAY, 1, nullptr);
+        return 1;
+    }
     switch (msg) {
         case WM_HOTKEY:
             if (wp == kHotkey) start_now();
@@ -332,17 +355,85 @@ HWND msg_window() {
         WNDCLASSEXW wc{ sizeof(wc) };
         wc.hInstance = g_hinst;
         wc.lpfnWndProc = msg_proc;
-        wc.lpszClassName = L"ExplorerPlusScreenshotMsg";
+        wc.lpszClassName = kAppClass;
         RegisterClassExW(&wc);
         s_msg = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, nullptr);
     }
     return s_msg;
 }
 
+// ------------------------------------------------------------------
+// Alt+Q held by the sync agent: screenshots with Explorer Plus closed
+// ------------------------------------------------------------------
+HWND s_agent = nullptr;
+bool s_agentHotkey = false;
+
+// the Explorer Plus windows holding Alt+Q let go of it, then the agent takes it
+bool agent_try_hotkey() {
+    if (s_agentHotkey) return true;
+    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));) {
+        DWORD_PTR r = 0;
+        SendMessageTimeoutW(w, msg_release(), 0, 0, SMTO_ABORTIFHUNG, 1000, &r);
+    }
+    s_agentHotkey = RegisterHotKey(s_agent, kHotkey, MOD_ALT | MOD_NOREPEAT, 'Q') != 0;
+    return s_agentHotkey;
+}
+
+// Alt+Q: a running Explorer Plus takes the screenshot (the editor joins its windows); none
+// running, one is started for it alone
+void agent_take() {
+    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        AllowSetForegroundWindow(pid);          // (the picker comes forward: Esc and Enter go to it)
+        DWORD_PTR r = 0;
+        if (SendMessageTimeoutW(w, msg_take(), 0, 0, SMTO_ABORTIFHUNG, 2000, &r) && r == 1) return;
+    }
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --screenshot";
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+LRESULT CALLBACK agent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg && msg == msg_take()) { agent_take(); return 1; }       // (as Alt+Q: tests post it)
+    switch (msg) {
+        case WM_HOTKEY:
+            if (wp == kHotkey) agent_take();
+            return 0;
+        case WM_TIMER:
+            if (wp == TIMER_RETRY && agent_try_hotkey()) KillTimer(h, TIMER_RETRY);
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
 } // namespace
+
+void screenshot_agent_init(bool hotkey) {
+    if (s_agent) return;
+    settings_load_all();                        // ([prefs] screenshotHotkey)
+    if (!settings_pref(L"screenshotHotkey", 1)) return;
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.hInstance = g_hinst ? g_hinst : GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = agent_proc;
+    wc.lpszClassName = kAgentClass;
+    RegisterClassExW(&wc);
+    s_agent = CreateWindowExW(0, kAgentClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    if (!s_agent || !hotkey) return;
+    // (another program has it, or an Explorer Plus too old to let go: tried again now and then)
+    if (!agent_try_hotkey()) SetTimer(s_agent, TIMER_RETRY, 5000, nullptr);
+}
 
 void screenshot_init() {
     if (!settings_pref(L"screenshotHotkey", 1) || !msg_window()) return;
+    s_wantHotkey = true;
     // (another Explorer Plus has it: taken over once that one ends)
     if (!try_hotkey()) SetTimer(s_msg, TIMER_RETRY, 5000, nullptr);
 }

@@ -6,7 +6,7 @@
 // The picture editor's objects in the picture's own pixels, and
 // what the mouse does with them: hit, moved, resized by a handle. Pure logic (unit tested).
 
-enum class ShapeKind { Rect, Ellipse, Arrow, Stroke, Text };
+enum class ShapeKind { Rect, Ellipse, Arrow, Stroke, Text, Badge };
 struct ShapePoint { double x, y; };
 
 struct Shape {
@@ -15,8 +15,9 @@ struct Shape {
     unsigned color = 0;                         // COLORREF
     bool fill = false;                          // a rectangle or ellipse filled with its colour
     double width = 4;                           // outline
-    double size = 32;                           // text: the font's height
+    double size = 32;                           // text, badge: the font's height
     std::wstring text;
+    int number = 0;                             // badge: the number in it
     std::shared_ptr<const std::vector<ShapePoint>> points;  // stroke samples shared by undo snapshots
     ShapePoint offset{};                         // stroke's translation since it was drawn
 };
@@ -25,9 +26,16 @@ struct ArrowHead { ShapePoint left, right; double shaftWidth; };
 ArrowHead shape_arrow_head(const Shape& s);
 Shape shape_stroke(std::vector<ShapePoint> points);
 
+// a numbered badge: a disc round (cx, cy), big enough for its number at `size`
+Shape shape_badge(double cx, double cy, int number, double size);
+// its number or size changed: the disc fitted again round the same centre
+void shape_badge_fit(Shape& s);
+// the number the next badge gets: one past the highest one there (1: none)
+int shapes_next_badge(const std::vector<Shape>& v);
+
 // the handles of a rectangle or ellipse:
 // 0 top-left, 1 top, 2 top-right, 3 right, 4 bottom-right, 5 bottom, 6 bottom-left, 7 left
-// arrows have a tail and tip handle, text and strokes have none
+// arrows have a tail and tip handle, text, strokes and badges have none
 int shape_handle_count(const Shape& s);
 void shape_handle_pos(const Shape& s, int h, double& x, double& y);
 // the handle within `tol` of (x, y), -1: none

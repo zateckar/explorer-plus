@@ -11,11 +11,13 @@
 // explorer-plus.exe --sync [--headless]                        (the sync agent, docs/sync-plan.md)
 // explorer-plus.exe --sync-folders                             (the Sync folders window alone)
 // explorer-plus.exe --sync-cli <command> [key=value ...]       (one request to the sync agent)
+// explorer-plus.exe --screenshot                               (the region picker alone: Alt+Q via the sync agent)
 struct CommandLine {
     std::wstring path;             // as given (relative paths: resolved by the caller)
     bool newWindow = false;
     bool play = false;
     bool notepad = false;
+    bool screenshot = false;
     bool sync = false, headless = false, syncFolders = false, syncCli = false;
     std::vector<std::wstring> syncArgs;    // --sync-cli: everything after it
 };

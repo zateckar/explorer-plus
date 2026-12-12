@@ -2,6 +2,7 @@
 #include "credstore.h"
 #include "crypto.h"
 #include "resource.h"
+#include "screenshot.h"
 #include "sync_config.h"
 #include "sync_crypt.h"
 #include "sync_engine.h"
@@ -102,6 +103,7 @@ public:
         }
         if (!m_headless) theme_init();      // (the tray menu in the system's light or dark)
         create_window();
+        screenshot_agent_init(!m_headless);     // (Alt+Q: screenshots with Explorer Plus closed)
         reload();
         m_server.start([this](const syncipc::Msg& m) { return handle(m); });
         MSG msg;

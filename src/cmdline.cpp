@@ -45,6 +45,7 @@ CommandLine parse_command_line(const wchar_t* cmdline) {
         if (lstrcmpiW(a, L"--sync") == 0) { out.sync = true; continue; }
         if (lstrcmpiW(a, L"--headless") == 0) { out.headless = true; continue; }
         if (lstrcmpiW(a, L"--sync-folders") == 0) { out.syncFolders = true; continue; }
+        if (lstrcmpiW(a, L"--screenshot") == 0) { out.screenshot = true; continue; }
         if (lstrcmpiW(a, L"--sync-cli") == 0) {
             out.syncCli = true;
             for (++i; i < args.size(); ++i) out.syncArgs.push_back(args[i]);

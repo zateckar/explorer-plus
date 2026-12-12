@@ -155,6 +155,9 @@ static void command_line() {
     CHECK_EQ(c.path, L"D:\\Notes\\to do.txt");
     c = parse_command_line(L"explorer-plus.exe --notepad");
     CHECK(c.notepad && c.path.empty());
+    c = parse_command_line(L"explorer-plus.exe --screenshot");
+    CHECK(c.screenshot && !c.play && !c.notepad && !c.sync && c.path.empty());
+    CHECK(!parse_command_line(L"explorer-plus.exe C:\\screenshot").screenshot);
     // a quoted path ending in a backslash, with more after it: the flags aren't swallowed
     c = parse_command_line(L"explorer-plus.exe \"C:\\My Folder\\\" --new-window");
     CHECK(c.newWindow);
@@ -607,6 +610,27 @@ static void shapes() {
     CHECK(!shape_hit(stroke, 20, 10, 0) && shape_hit(original, 20, 10, 0));
     CHECK(shape_hit(shape_stroke({{4, 8}}), 4, 8, 0));
     CHECK(!shape_hit(shape_stroke({}), 0, 0, 0));
+
+    // numbered badges: a disc round the click, numbered one past the highest there
+    std::vector<Shape> marks = { r };
+    CHECK(shapes_next_badge(marks) == 1);
+    Shape b1 = shape_badge(100, 100, shapes_next_badge(marks), 20);
+    CHECK(b1.kind == ShapeKind::Badge && b1.number == 1 && b1.fill);
+    CHECK(b1.x0 == 84 && b1.x1 == 116 && b1.y0 == 84 && b1.y1 == 116);      // (radius 0.8 x size)
+    marks.push_back(b1);
+    marks.push_back(shape_badge(200, 100, shapes_next_badge(marks), 20));
+    CHECK(marks.back().number == 2 && shapes_next_badge(marks) == 3);
+    marks[1].number = 9;                                    // (changed by hand: the next follows it)
+    CHECK(shapes_next_badge(marks) == 10);
+    CHECK(shape_hit(b1, 100, 100, 0) && shape_hit(b1, 115, 100, 0) && !shape_hit(b1, 114, 114, 0));
+    CHECK(shape_handle_count(b1) == 0 && shape_handle_at(b1, 84, 84, 3) == -1);
+    Shape b12 = shape_badge(50, 50, 12, 20);                // two digits: wider, the same centre
+    CHECK(b12.x1 - b12.x0 > b1.x1 - b1.x0 && b12.x0 + b12.x1 == 100 && b12.y1 - b12.y0 == b12.x1 - b12.x0);
+    b12.number = 3;
+    shape_badge_fit(b12);
+    CHECK(b12.x0 == 34 && b12.x1 == 66);
+    shape_move(b12, 10, 0);
+    CHECK(shape_hit(b12, 60, 50, 0) && !shape_hit(b12, 30, 50, 0));
 }
 
 static std::vector<std::wstring> names(int n, int from = 0) {

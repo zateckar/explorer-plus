@@ -55,8 +55,39 @@ Shape shape_stroke(std::vector<ShapePoint> points) {
     return s;
 }
 
+void shape_badge_fit(Shape& s) {
+    int digits = 1;
+    for (int n = std::abs(s.number); n >= 10; n /= 10) ++digits;
+    if (s.number < 0) ++digits;
+    // (a digit is about 0.55 of the font's height wide; the disc keeps a margin round them)
+    double r = std::max(s.size * 0.8, digits * s.size * 0.55 / 2 + s.size * 0.4);
+    double cx = (s.x0 + s.x1) / 2, cy = (s.y0 + s.y1) / 2;
+    s.x0 = cx - r; s.x1 = cx + r;
+    s.y0 = cy - r; s.y1 = cy + r;
+}
+
+Shape shape_badge(double cx, double cy, int number, double size) {
+    Shape s;
+    s.kind = ShapeKind::Badge;
+    s.x0 = s.x1 = cx;
+    s.y0 = s.y1 = cy;
+    s.number = number;
+    s.size = size;
+    s.width = 0;
+    s.fill = true;
+    shape_badge_fit(s);
+    return s;
+}
+
+int shapes_next_badge(const std::vector<Shape>& v) {
+    int high = 0;
+    for (const auto& s : v)
+        if (s.kind == ShapeKind::Badge) high = std::max(high, s.number);
+    return high + 1;
+}
+
 int shape_handle_count(const Shape& s) {
-    if (s.kind == ShapeKind::Text || s.kind == ShapeKind::Stroke) return 0;
+    if (s.kind == ShapeKind::Text || s.kind == ShapeKind::Stroke || s.kind == ShapeKind::Badge) return 0;
     return s.kind == ShapeKind::Arrow ? 2 : 8;
 }
 
@@ -87,6 +118,10 @@ int shape_handle_at(const Shape& s, double x, double y, double tol) {
 
 bool shape_hit(const Shape& s, double x, double y, double tol) {
     double t = tol + (s.kind == ShapeKind::Text ? 0 : s.width / 2);
+    if (s.kind == ShapeKind::Badge) {
+        double r = (s.x1 - s.x0) / 2 + tol;
+        return std::hypot(x - (s.x0 + s.x1) / 2, y - (s.y0 + s.y1) / 2) <= r;
+    }
     if (s.kind == ShapeKind::Arrow) {
         ShapePoint p{ x, y }, tail{ s.x0, s.y0 }, tip{ s.x1, s.y1 };
         auto [left, right, shaftWidth] = shape_arrow_head(s);

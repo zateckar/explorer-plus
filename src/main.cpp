@@ -1065,6 +1065,20 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         theme_shutdown();
         std::_Exit(code);                   // (as below: detached workers may still run)
     }
+    if (cl.screenshot) {
+        // Alt+Q held by the sync agent, no Explorer Plus running: the region picker alone, then
+        // its picture editor (ends with the last of them; cancelled: at once)
+        screenshot_start(0);
+        MSG pm{};
+        while (GetMessageW(&pm, nullptr, 0, 0) > 0)
+            if (!tool_window_message(pm)) {
+                TranslateMessage(&pm);
+                DispatchMessageW(&pm);
+            }
+        perf_flush();
+        theme_shutdown();
+        std::_Exit((int)pm.wParam);
+    }
     if (cl.syncFolders) {
         // from the sync agent's tray icon: the Sync folders window alone
         sync_folders_dialog(nullptr);

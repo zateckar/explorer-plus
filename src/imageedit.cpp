@@ -22,7 +22,7 @@ namespace gp = Gdiplus;
 const wchar_t kClass[] = L"ExplorerPlusEditor";
 const UINT WM_TEXT_DONE = WM_APP + 60;      // the text box is done: wParam 1 keep, 0 drop the change
 
-enum class Tool { Select, Rect, Ellipse, Arrow, Freehand, Text };
+enum class Tool { Select, Rect, Ellipse, Arrow, Freehand, Text, Badge };
 
 const COLORREF kColors[] = {
     RGB(232, 17, 35), RGB(247, 99, 12), RGB(255, 196, 0), RGB(16, 137, 62),
@@ -36,8 +36,8 @@ const int kSizes[] = { 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128 };
 
 // the toolbar's buttons
 enum Btn : int {
-    B_SELECT, B_RECT, B_ELLIPSE, B_ARROW, B_FREEHAND, B_TEXT,
-    B_COLOR,                                    // .. + kColorCount - 1
+    B_SELECT, B_RECT, B_ELLIPSE, B_ARROW, B_FREEHAND, B_TEXT, B_BADGE,
+    B_COLOR,                                   // .. + kColorCount - 1
     B_MORE = B_COLOR + kColorCount,
     B_FILL, B_WIDTH, B_SIZE,
     B_UNDO, B_REDO, B_DELETE,
@@ -175,9 +175,38 @@ void draw_stroke(gp::Graphics& g, const std::vector<ShapePoint>& points, ShapePo
 }
 
 bool can_fill(ShapeKind kind) { return kind == ShapeKind::Rect || kind == ShapeKind::Ellipse; }
+// text and badges go by the text size, the rest by the line width
+bool sized_by_text(ShapeKind kind) { return kind == ShapeKind::Text || kind == ShapeKind::Badge; }
+
+// a disc in the colour, the number on it in white (black on a light colour)
+void draw_badge(gp::Graphics& g, const Shape& s) {
+    gp::RectF r((gp::REAL)s.x0, (gp::REAL)s.y0, (gp::REAL)(s.x1 - s.x0), (gp::REAL)(s.y1 - s.y0));
+    gp::SolidBrush disc(gcolor(s.color));
+    g.FillEllipse(&disc, r);
+    double lum = (0.299 * GetRValue(s.color) + 0.587 * GetGValue(s.color) + 0.114 * GetBValue(s.color)) / 255;
+    gp::SolidBrush ink(lum > 0.6 ? gp::Color(255, 0, 0, 0) : gp::Color(255, 255, 255, 255));
+    static gp::FontFamily* ff = [] {
+        auto* f = new gp::FontFamily(L"Segoe UI");
+        if (f->GetLastStatus() != gp::Ok) { delete f; f = new gp::FontFamily(L"Arial"); }
+        return f;
+    }();
+    gp::Font f(ff, (gp::REAL)s.size, gp::FontStyleBold, gp::UnitPixel);
+    gp::StringFormat fmt(gp::StringFormat::GenericTypographic());
+    fmt.SetAlignment(gp::StringAlignmentCenter);
+    fmt.SetLineAlignment(gp::StringAlignmentCenter);
+    fmt.SetFormatFlags(fmt.GetFormatFlags() | gp::StringFormatFlagsNoWrap | gp::StringFormatFlagsNoClip);
+    std::wstring t = std::to_wstring(s.number);
+    // (the font's line box puts digits a little low in the disc: raised slightly)
+    r.Y -= (gp::REAL)(s.size * 0.04);
+    g.DrawString(t.c_str(), (INT)t.size(), &f, r, &fmt, &ink);
+}
 
 void draw_shape(gp::Graphics& g, const Shape& s) {
     gp::Color c = gcolor(s.color);
+    if (s.kind == ShapeKind::Badge) {
+        draw_badge(g, s);
+        return;
+    }
     if (s.kind == ShapeKind::Arrow) {
         draw_arrow(g, s, c);
         return;
@@ -452,7 +481,7 @@ void select(Editor& e, int i) {
     if (e.sel >= 0) {                       // (the toolbar shows what it has)
         const Shape& s = e.shapes[e.sel];
         e.color = s.color;
-        if (s.kind == ShapeKind::Text) e.textSize = s.size;
+        if (sized_by_text(s.kind)) e.textSize = s.size;
         else {
             if (can_fill(s.kind)) e.fill = s.fill;
             e.width = s.width;
@@ -512,7 +541,7 @@ void set_fill(Editor& e, bool on) {
 
 void set_width(Editor& e, double wd) {
     e.width = wd;
-    if (e.sel >= 0 && !e.edit && e.shapes[e.sel].kind != ShapeKind::Text && e.shapes[e.sel].width != wd) {
+    if (e.sel >= 0 && !e.edit && !sized_by_text(e.shapes[e.sel].kind) && e.shapes[e.sel].width != wd) {
         checkpoint(e);
         e.shapes[e.sel].width = wd;
         invalidate_canvas(e);
@@ -528,13 +557,27 @@ void set_size(Editor& e, double size) {
         e.editSize = size;
         text_font(e);
         fit_text_box(e);
-    } else if (e.sel >= 0 && e.shapes[e.sel].kind == ShapeKind::Text && e.shapes[e.sel].size != size) {
+    } else if (e.sel >= 0 && sized_by_text(e.shapes[e.sel].kind) && e.shapes[e.sel].size != size) {
         checkpoint(e);
-        e.shapes[e.sel].size = size;
-        measure_text(e.shapes[e.sel]);
+        Shape& s = e.shapes[e.sel];
+        s.size = size;
+        if (s.kind == ShapeKind::Badge) shape_badge_fit(s);
+        else measure_text(s);
         invalidate_canvas(e);
     }
     invalidate_bar(e);
+}
+
+// the selected badge's number one up or down (+ / -); the next badges count on from the highest
+bool step_badge(Editor& e, int by) {
+    if (e.sel < 0 || e.edit || e.shapes[e.sel].kind != ShapeKind::Badge) return false;
+    Shape& s = e.shapes[e.sel];
+    if (s.number + by < 0) return true;
+    if (!e.nudging) { checkpoint(e); e.nudging = true; }       // (a run of presses: one undo step)
+    s.number += by;
+    shape_badge_fit(s);
+    invalidate_canvas(e);
+    return true;
 }
 
 void set_tool(Editor& e, Tool t) {
@@ -700,7 +743,7 @@ int layout_bar(const Editor& e, int width, bool compact, RECT* buttons) {
         x += wd + sp;
     };
     auto gap = [&] { x += px(e, compact ? 4 : 14); };
-    for (int b = B_SELECT; b <= B_TEXT; ++b) put(b, tool);
+    for (int b = B_SELECT; b <= B_BADGE; ++b) put(b, tool);
     gap();
     for (int i = 0; i < kColorCount; ++i) put(B_COLOR + i, px(e, compact ? 26 : 30));
     put(B_MORE, px(e, compact ? 32 : 36));
@@ -779,7 +822,7 @@ bool enabled(const Editor& e, int b) {
                 ShapeKind kind = e.shapes[e.sel].kind;
                 return can_fill(kind) || kind == ShapeKind::Text;
             }
-            return e.tool != Tool::Arrow && e.tool != Tool::Freehand;
+            return e.tool != Tool::Arrow && e.tool != Tool::Freehand && e.tool != Tool::Badge;
         case B_UNDO: return !e.undo.empty();
         case B_REDO: return !e.redo.empty();
         case B_DELETE: return e.sel >= 0 && !e.edit;
@@ -795,6 +838,7 @@ bool toggled(const Editor& e, int b) {
         case B_ARROW: return e.tool == Tool::Arrow;
         case B_FREEHAND: return e.tool == Tool::Freehand;
         case B_TEXT: return e.tool == Tool::Text;
+        case B_BADGE: return e.tool == Tool::Badge;
         case B_FILL: return enabled(e, b) && e.fill;
     }
     return false;
@@ -830,6 +874,10 @@ void tool_icon(Editor& e, gp::Graphics& g, int b, const RECT& r, COLORREF c) {
         arrow.width = 1.7 * u;
         shape_span(arrow, cx - 7 * u, cy + 7 * u, cx + 7 * u, cy - 7 * u, false);
         draw_arrow(g, arrow, gcolor(c));
+    } else if (b == B_BADGE) {
+        Shape badge = shape_badge(cx, cy, 1, 11 * u);
+        badge.color = c;
+        draw_badge(g, badge);
     }
 }
 
@@ -864,7 +912,7 @@ void paint_bar(Editor& e, HDC dc, const RECT& rc) {
             continue;
         }
         switch (b) {
-            case B_SELECT: case B_RECT: case B_ELLIPSE: case B_ARROW: tool_icon(e, g, b, r, fg); break;
+            case B_SELECT: case B_RECT: case B_ELLIPSE: case B_ARROW: case B_BADGE: tool_icon(e, g, b, r, fg); break;
             case B_FREEHAND: glyph(e, dc, L'\xE70F', r, fg); break;
             case B_TEXT: glyph(e, dc, L'\xE8D2', r, fg); break;
             case B_MORE: glyph(e, dc, L'\xE790', r, fg); break;
@@ -942,7 +990,7 @@ void paint(Editor& e) {
         if (e.sel >= 0 && e.sel < (int)e.shapes.size() && !(e.edit && e.sel == e.editing)) {
             const Shape& s = e.shapes[e.sel];
             if (s.kind != ShapeKind::Arrow) {
-                double pad = s.kind == ShapeKind::Text ? px(e, 4) : 0;
+                double pad = sized_by_text(s.kind) ? px(e, 4) : 0;
                 if (s.kind == ShapeKind::Stroke) pad = px(e, 4) + s.width * e.k / 2;
                 gp::RectF box((gp::REAL)(e.ox + s.x0 * e.k - pad), (gp::REAL)(e.oy + s.y0 * e.k - pad),
                               (gp::REAL)((s.x1 - s.x0) * e.k + 2 * pad), (gp::REAL)((s.y1 - s.y0) * e.k + 2 * pad));
@@ -1039,6 +1087,26 @@ void on_down(Editor& e, int x, int y, bool dbl) {
             if (hit >= 0 && e.shapes[hit].kind == ShapeKind::Text) begin_text(e, hit, 0, 0);
             else begin_text(e, -1, std::clamp(X, 0.0, (double)e.w), std::clamp(Y, 0.0, (double)e.h));
             break;
+        case Tool::Badge:
+            if (hit >= 0 && e.shapes[hit].kind == ShapeKind::Badge) {     // (one there: moved)
+                select(e, hit);
+                begin_drag(e, Editor::Drag::Move, X, Y);
+                break;
+            }
+            if (X < 0 || Y < 0 || X >= e.w || Y >= e.h) break;
+            // put where clicked, numbered on from the highest; dragged on, it moves with the mouse
+            e.sel = -1;
+            begin_drag(e, Editor::Drag::New, X, Y);
+            {
+                Shape s = shape_badge(X, Y, shapes_next_badge(e.shapes), e.textSize);
+                s.color = e.color;
+                e.shapes.push_back(s);
+                e.sel = (int)e.shapes.size() - 1;
+                e.before = s;
+            }
+            invalidate_canvas(e);
+            invalidate_bar(e);
+            break;
         default: {
             X = std::clamp(X, 0.0, (double)e.w);
             Y = std::clamp(Y, 0.0, (double)e.h);
@@ -1085,7 +1153,10 @@ void on_move(Editor& e, int x, int y, bool shift) {
     Shape s = e.before;
     switch (e.drag) {
         case Editor::Drag::New:
-            shape_span(s, e.ax, e.ay, std::clamp(X, 0.0, (double)e.w), std::clamp(Y, 0.0, (double)e.h), shift);
+            if (s.kind == ShapeKind::Badge)
+                shape_move(s, std::clamp(X, 0.0, (double)e.w) - e.ax, std::clamp(Y, 0.0, (double)e.h) - e.ay);
+            else
+                shape_span(s, e.ax, e.ay, std::clamp(X, 0.0, (double)e.w), std::clamp(Y, 0.0, (double)e.h), shift);
             break;
         case Editor::Drag::Move: {
             double dx = X - e.ax, dy = Y - e.ay;
@@ -1134,7 +1205,8 @@ void end_drag(Editor& e, bool keep, int releasedButton = -1) {
         if (d == Editor::Drag::New) e.sel = -1;
     } else if (d == Editor::Drag::New) {
         const Shape& s = e.shapes[e.sel];
-        if (std::abs(s.x1 - s.x0) * e.k < 3 && std::abs(s.y1 - s.y0) * e.k < 3) {  // (a click: nothing drawn)
+        if (s.kind != ShapeKind::Badge &&             // (a badge is put by a click)
+            std::abs(s.x1 - s.x0) * e.k < 3 && std::abs(s.y1 - s.y0) * e.k < 3) {  // (a click: nothing drawn)
             e.shapes.pop_back();
             e.sel = -1;
         } else {
@@ -1181,6 +1253,7 @@ void menu_choice(Editor& e, int b) {
         case B_ARROW: set_tool(e, Tool::Arrow); break;
         case B_FREEHAND: set_tool(e, Tool::Freehand); break;
         case B_TEXT: set_tool(e, Tool::Text); break;
+        case B_BADGE: set_tool(e, Tool::Badge); break;
         case B_MORE: {
             CHOOSECOLORW cc{ sizeof(cc) };
             cc.hwndOwner = e.wnd;
@@ -1245,6 +1318,9 @@ bool key(Editor& e, UINT vk) {
         case 'A': set_tool(e, Tool::Arrow); return true;
         case 'P': set_tool(e, Tool::Freehand); return true;
         case 'T': set_tool(e, Tool::Text); return true;
+        case 'N': set_tool(e, Tool::Badge); return true;
+        case VK_ADD: case VK_OEM_PLUS: step_badge(e, 1); return true;
+        case VK_SUBTRACT: case VK_OEM_MINUS: step_badge(e, -1); return true;
         case 'F': if (enabled(e, B_FILL)) set_fill(e, !e.fill); return true;
         case VK_RETURN:
             if (e.sel >= 0 && e.shapes[e.sel].kind == ShapeKind::Text) begin_text(e, e.sel, 0, 0);
@@ -1303,10 +1379,11 @@ const wchar_t* tip_text(int b) {
         case B_ARROW: return L"Arrow (A)";
         case B_FREEHAND: return L"Freehand (P)";
         case B_TEXT: return L"Text (T)";
+        case B_BADGE: return L"Numbers (N) - each click the next one; + / -: change the selected";
         case B_MORE: return L"More colors";
         case B_FILL: return L"Fill with the color (F)";
         case B_WIDTH: return L"Line width";
-        case B_SIZE: return L"Text size";
+        case B_SIZE: return L"Text and number size";
         case B_UNDO: return L"Undo (Ctrl+Z)";
         case B_REDO: return L"Redo (Ctrl+Y)";
         case B_DELETE: return L"Delete (Del)";
