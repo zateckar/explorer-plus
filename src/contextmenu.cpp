@@ -596,7 +596,10 @@ struct MenuThread {
     int depth = 0;                                  // (its own thread's: runs within runs)
 };
 static std::vector<MenuThread*> s_menuThreads;      // (the window's thread's; never freed)
-static const ULONGLONG kStuckMs = 5000;
+// (busy this long: not waited behind - as long as the first wait for a menu. A menu builds in
+// well under it, and a new thread builds its first as fast (the warm-up is the process's); one
+// queued behind a hung handler wouldn't come at all)
+static const ULONGLONG kStuckMs = 250;
 static const size_t kMaxMenuThreads = 6;
 
 static LRESULT CALLBACK menu_thread_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
