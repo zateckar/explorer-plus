@@ -15,8 +15,7 @@ struct MediaItem {
 // Queue for pictures only; playlists play what they list)
 enum class PlayerOffer { None, Play, View };
 PlayerOffer player_offer(const std::vector<MediaItem>& items);
-// Play (the queue becomes these; one picture: its folder's pictures, from it) or Queue
-// (appended; plays when nothing does)
+// Play in a new tab (one picture: its folder's pictures, from it) or append with Queue.
 void player_open(const std::vector<MediaItem>& items, bool enqueue);
 // "Create playlist": asks where, then writes an .m3u8 / .m3u of the items' sound and video
 // (folders: as Play would queue them)

@@ -23,8 +23,8 @@ File Explorer while starting in well under 100 ms.
 - **Text size**: Ctrl+Plus / Ctrl+Minus / Ctrl+0 scales the panes' text (80–200 %).
 - **Command bar**: in the "…" menu by default; "Show command bar" brings the row back.
 - **Search**: Windows Search where the folder is indexed, otherwise a recursive search.
-- **Compact context menu** as in Windows 11, with your own promoted items (see Settings);
-  "Show more options" (Shift+F10) for the classic menu.
+- **Compact context menu** with the Windows shell's commands and your own promoted items
+  (see Settings). "Show more options" (Shift+F10) opens the classic menu.
 - **File operations** through the shell: copy, move, rename, delete, new items, drag and
   drop, clipboard.
 - **Large folders**: 30,000 files are on screen in ~60 ms and complete in under 0.2 s.
@@ -34,6 +34,7 @@ File Explorer while starting in well under 100 ms.
   the window, kept across restarts: one plays while you edit another (Ctrl+N new, Ctrl+W
   close, Ctrl+Tab switch, F2 or double-click to rename, drag to reorder). Drag a queue's
   items to reorder them, or onto another tab (or "+") to move them there; Ctrl copies.
+  Opening a picture or media file starts a new viewer tab. Queue adds to the selected tab.
   Shuffle, repeat, loudness levelling, full screen, media keys and taskbar thumbnail
   buttons. Plays whatever Windows' Media Foundation can, nothing to install. Keys: Space
   play / pause, Left / Right seek, Ctrl+Left / Right previous / next, Up / Down volume,
@@ -65,8 +66,10 @@ File Explorer while starting in well under 100 ms.
   to 64 MB open at once.
 - **Screenshots** (Alt+Q anywhere, or "…" ▸ Take a screenshot): a region or the whole screen,
   copied to the clipboard and opened in the picture editor.
-- **Picture editor**: rectangles, ellipses and text that stay editable until saved; undo /
-  redo; saves PNG, JPEG, BMP, GIF or TIFF.
+- **Picture editor**: rectangles, ellipses, arrows, freehand strokes and text stay editable
+  until saved. Press P and drag to draw freehand with the selected color and line width.
+  Press A and drag from tail to tip to draw an arrow. Hold Shift to snap to 45° angles.
+  The editor supports undo and redo and saves PNG, JPEG, BMP, GIF or TIFF.
 - **Sync folders** ("…" ▸ Sync folders...): keep folders the same on your PCs through an S3
   bucket, a Git repository (Azure DevOps too) or a shared folder, end-to-end encrypted. See
   below.

@@ -1,5 +1,6 @@
 #include "tabs.h"
 #include <algorithm>
+#include <numeric>
 using std::max;
 using std::min;
 #include "navigation.h"
@@ -666,7 +667,7 @@ static int s_pressClose = -1, s_pressMiddle = -1;
 static bool s_pressPlus = false;
 static std::unordered_map<ULONGLONG, int> s_iconCache;   // pidl signature -> system icon
 
-struct TabUI { RECT rect; RECT close; };
+struct TabUI { RECT rect{}; RECT close{}; };
 
 // A tab's icon is looked up on a worker (a share's icon can take the server's timeout);
 // the plain folder icon stands in until it is known.
@@ -704,33 +705,68 @@ static int tab_icon(PCIDLIST_ABSOLUTE p) {
 
 static int tab_top() { return S(8); }
 
+static bool tab_has_close(int i) {
+    return i == g_activeTab && !s_tabs[i].pinned;
+}
+
+static void fit_tab_widths(std::vector<int>& widths, int available) {
+    if (widths.empty()) return;
+    int total = std::accumulate(widths.begin(), widths.end(), 0);
+    if (total <= available) {
+        int extra = available - total, count = (int)widths.size();
+        for (int i = 0; i < count; ++i) widths[i] += extra / count + (i < extra % count);
+        return;
+    }
+
+    // Shrink the widest tabs first, leaving room for short names that already fit.
+    auto used = [&](int cap) {
+        return std::accumulate(widths.begin(), widths.end(), 0,
+                               [cap](int sum, int w) { return sum + min(w, cap); });
+    };
+    int low = 0, high = *std::max_element(widths.begin(), widths.end());
+    while (low < high) {
+        int mid = low + (high - low + 1) / 2;
+        if (used(mid) <= available) low = mid;
+        else high = mid - 1;
+    }
+    int leftover = available - used(low);
+    for (int& w : widths) {
+        if (w <= low) continue;
+        w = low;
+        if (leftover > 0) { ++w; --leftover; }
+    }
+}
+
 static void layout_tabs(int stripW, std::vector<TabUI>& out, RECT* plus) {
     out.clear();
     HDC hdc = s_strip ? GetDC(s_strip) : nullptr;
     HGDIOBJ of = hdc ? SelectObject(hdc, g_font) : nullptr;
     int h = layout_caption_h();
     int left = S(12);
-    int avail = max((int)S(100), stripW - left - S(48) - S(40));   // "+" and a drag area stay visible
+    int avail = max(0, stripW - left - S(6) - S(32) - S(40));   // "+" and a drag area
     std::vector<int> widths;
-    int total = 0;
-    for (auto& t : s_tabs) {
-        int tw = hdc ? text_width(hdc, t.shown().name.c_str(), (int)t.shown().name.size()) : 0;
-        int w = S(12) + S(16) + S(10) + tw + S(8) + (t.pinned ? S(4) : S(28)) + S(4);
-        widths.push_back(max((int)S(96), min(w, (int)S(240))));
-        total += widths.back();
+    int n = (int)s_tabs.size();
+    int closeSpace = n > 0 && tab_has_close(g_activeTab) ? min(S(6) + S(24) + S(4) - S(8), avail / 2) : 0;
+    widths.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        const auto& name = s_tabs[i].shown().name;
+        int tw = hdc ? text_width(hdc, name.c_str(), (int)name.size()) : 0;
+        int w = S(12) + S(16) + S(10) + tw + S(8);
+        widths.push_back(max(S(72), w));
     }
     if (hdc) { SelectObject(hdc, of); ReleaseDC(s_strip, hdc); }
-    int n = (int)s_tabs.size();
-    if (total > avail && n > 0) {
-        int each = max((int)S(56), avail / n);
-        for (auto& w : widths) w = min(w, each);
-    }
+    fit_tab_widths(widths, avail - closeSpace);
+    if (closeSpace) widths[g_activeTab] += closeSpace;
     int x = left;
     for (int i = 0; i < n; ++i) {
         TabUI ui;
         ui.rect = { x, tab_top(), x + widths[i], h };
-        int cs = S(24), cy = tab_top() + (h - tab_top() - cs) / 2;
-        ui.close = { ui.rect.right - S(6) - cs, cy, ui.rect.right - S(6), cy + cs };
+        if (tab_has_close(i) && widths[i] >= S(12)) {
+            int margin = min(S(6), widths[i] / 6);
+            int cs = min(S(24), widths[i] - 2 * margin);
+            int cy = tab_top() + (h - tab_top() - cs) / 2;
+            ui.close = { ui.rect.right - margin - cs, cy, ui.rect.right - margin, cy + cs };
+        }
         out.push_back(ui);
         x += widths[i];
     }
@@ -749,7 +785,7 @@ static int hit_tab(POINT pt, bool* onClose, bool* onPlus) {
     if (onPlus) *onPlus = PtInRect(&plus, pt) != 0;
     for (size_t i = 0; i < uis.size(); ++i) {
         if (PtInRect(&uis[i].rect, pt)) {
-            *onClose = !s_tabs[i].pinned && PtInRect(&uis[i].close, pt);
+            *onClose = PtInRect(&uis[i].close, pt) != 0;
             return (int)i;
         }
     }
@@ -771,11 +807,14 @@ static void paint_strip(HWND hwnd) {
     ImageList_GetIconSize(il, &iconW, &iconH);     // (the list's own size, not this monitor's metric)
     for (size_t i = 0; i < uis.size(); ++i) {
         const TabUI& u = uis[i];
+        int width = u.rect.right - u.rect.left;
+        if (width <= 0) continue;
         bool active = (int)i == g_activeTab;
         bool hover = (int)i == s_hoverTab;
         if (active) {
-            fill_tab_shape(bp.dc, u.rect, S(8), p.layer);
-        } else if (hover) {
+            if (width >= S(16)) fill_tab_shape(bp.dc, u.rect, S(8), p.layer);
+            else fill_rect(bp.dc, u.rect, p.layer);
+        } else if (hover && width > S(4)) {
             RECT hr{ u.rect.left + S(2), u.rect.top + S(2), u.rect.right - S(2), u.rect.bottom - S(4) };
             fill_rrect(bp.dc, hr, S(6), p.tabHover);
         }
@@ -786,26 +825,32 @@ static void paint_strip(HWND hwnd) {
             RECT s{ u.rect.right - 1, cy - S(8), u.rect.right, cy + S(8) };
             fill_rect(bp.dc, s, sepColor);
         }
-        int x = u.rect.left + S(12);
+        bool close = !IsRectEmpty(&u.close);
+        int x = u.rect.left + min(S(12), width / 6);
+        int textRight = close ? u.close.left - S(4) : u.rect.right - min(S(8), width / 8);
         int cy = (u.rect.top + u.rect.bottom) / 2;
-        if (s_tabs[i].pinned) {
-            RECT pr{ x, u.rect.top, x + S(16), u.rect.bottom };
-            draw_glyph(bp.dc, L'\xE718', pr, active ? p.accent : p.textSecondary, 12);
-        } else {
-            int icon = tab_icon(s_tabs[i].shown().current);
-            if (icon >= 0) ImageList_Draw(il, icon, bp.dc, x, cy - iconH / 2, ILD_TRANSPARENT);
+        if (textRight - x >= S(46)) {
+            if (s_tabs[i].pinned) {
+                RECT pr{ x, u.rect.top, x + S(16), u.rect.bottom };
+                draw_glyph(bp.dc, L'\xE718', pr, active ? p.accent : p.textSecondary, 12);
+            } else {
+                int icon = tab_icon(s_tabs[i].shown().current);
+                if (icon >= 0) ImageList_Draw(il, icon, bp.dc, x, cy - iconH / 2, ILD_TRANSPARENT);
+            }
+            x += S(16) + S(10);
         }
-        x += S(16) + S(10);
-        RECT tr{ x, u.rect.top, (s_tabs[i].pinned ? u.rect.right - S(8) : u.close.left - S(4)), u.rect.bottom };
-        SetTextColor(bp.dc, activeWnd ? p.text : p.textSecondary);
-        DrawTextW(bp.dc, s_tabs[i].shown().name.c_str(), -1, &tr,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-        if (s_kbd.focus == (int)i) {
+        if (textRight > x) {
+            RECT tr{ x, u.rect.top, textRight, u.rect.bottom };
+            SetTextColor(bp.dc, activeWnd ? p.text : p.textSecondary);
+            DrawTextW(bp.dc, s_tabs[i].shown().name.c_str(), -1, &tr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+        if (s_kbd.focus == (int)i && width > S(4)) {
             RECT fr{ u.rect.left + S(2), u.rect.top + S(2), u.rect.right - S(2), u.rect.bottom - S(4) };
             kbdrow_ring(bp.dc, fr, S(6));
         }
-        if (!s_tabs[i].pinned) {
-            if (hover && s_hoverClose) fill_rrect(bp.dc, u.close, S(4), blend(active ? p.layer : p.tabHover, p.text, 0.08));
+        if (close) {
+            if (hover && s_hoverClose) fill_rrect(bp.dc, u.close, S(4), blend(p.layer, p.text, 0.08));
             draw_glyph(bp.dc, L'\xE711', u.close, p.text, 10);
         }
     }
@@ -814,55 +859,40 @@ static void paint_strip(HWND hwnd) {
     if (s_kbd.focus == (int)uis.size()) kbdrow_ring(bp.dc, plus, S(4));
 }
 
-// screen readers: each tab (selected = the active one), its close button, then "New tab"
-struct AccTabsItem { int tab; bool close; bool plus; };
-static std::vector<AccTabsItem> acc_items() {
-    std::vector<AccTabsItem> v;
-    for (int i = 0; i < (int)s_tabs.size(); ++i) {
-        v.push_back({ i, false, false });
-        if (!s_tabs[i].pinned) v.push_back({ i, true, false });
-    }
-    v.push_back({ -1, false, true });
-    return v;
-}
+// The tabs and "+" use the keyboard row's indices. The active close button follows them.
 static const AccSource s_acc = [] {
     AccSource a;
     a.name = L"Tabs";
     a.role = ROLE_SYSTEM_PAGETABLIST;
-    a.count = [] { return (int)acc_items().size(); };
+    a.count = [] { return (int)s_tabs.size() + 1 + (!s_tabs.empty() && tab_has_close(g_activeTab)); };
     a.child = [](int i) {
         AccChild c;
-        AccTabsItem it = acc_items()[i];
+        int count = (int)s_tabs.size();
         std::vector<TabUI> uis;
         RECT rc{}, plus{};
         GetClientRect(s_strip, &rc);
         layout_tabs(rc.right, uis, &plus);
-        if (it.plus) {
+        if (i == count) {
             c.name = L"New tab"; c.shortcut = L"Ctrl+T"; c.action = L"Press"; c.rc = plus;
-        } else if (it.close) {
-            c.name = L"Close tab " + s_tabs[it.tab].shown().name; c.shortcut = L"Ctrl+W"; c.action = L"Press";
-            c.rc = uis[it.tab].close;
+        } else if (i > count) {
+            c.name = L"Close tab " + s_tabs[g_activeTab].shown().name; c.shortcut = L"Ctrl+W"; c.action = L"Press";
+            c.rc = uis[g_activeTab].close;
         } else {
-            c.name = s_tabs[it.tab].shown().name + (s_tabs[it.tab].pinned ? L" (pinned)" : L"");
+            c.name = s_tabs[i].shown().name + (s_tabs[i].pinned ? L" (pinned)" : L"");
             c.role = ROLE_SYSTEM_PAGETAB;
-            c.state = STATE_SYSTEM_SELECTABLE | (it.tab == g_activeTab ? STATE_SYSTEM_SELECTED : 0);
+            c.state = STATE_SYSTEM_SELECTABLE | (i == g_activeTab ? STATE_SYSTEM_SELECTED : 0);
             c.action = L"Switch";
-            c.rc = uis[it.tab].rect;
+            c.rc = uis[i].rect;
         }
+        if (IsRectEmpty(&c.rc)) c.state |= STATE_SYSTEM_OFFSCREEN;
         return c;
     };
-    a.focus = [] {
-        auto v = acc_items();
-        for (int n = 0; n < (int)v.size(); ++n)
-            if ((v[n].plus && s_kbd.focus == (int)s_tabs.size()) || (!v[n].close && !v[n].plus && v[n].tab == s_kbd.focus))
-                return n;
-        return -1;
-    };
+    a.focus = [] { return s_kbd.focus <= (int)s_tabs.size() ? s_kbd.focus : -1; };
     a.action = [](int i) {
-        AccTabsItem it = acc_items()[i];
-        if (it.plus) tabmodel_new_tab();
-        else if (it.close) tabmodel_close_tab(it.tab);
-        else tabmodel_switch_to(it.tab);
+        int count = (int)s_tabs.size();
+        if (i == count) tabmodel_new_tab();
+        else if (i > count) tabmodel_close_tab(g_activeTab);
+        else tabmodel_switch_to(i);
     };
     return a;
 }();
@@ -896,6 +926,7 @@ static LRESULT CALLBACK strip_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (s_draggingTab < 0 && hit_tab(pt, &oc, &op) < 0 && !op) return HTTRANSPARENT;
             return HTCLIENT;
         }
+        case WM_SIZE: InvalidateRect(hwnd, nullptr, FALSE); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint_strip(hwnd); return 0;
         case WM_MOUSEMOVE: {
@@ -1045,8 +1076,5 @@ void tabstrip_refresh() {
     InvalidateRect(s_strip, nullptr, FALSE);
     // the tab list or the active tab may have changed
     acc_notify(s_strip, EVENT_OBJECT_REORDER, -1);
-    for (int i = 0, n = 0; i < (int)s_tabs.size(); ++i, ++n) {
-        if (i == g_activeTab) { acc_notify(s_strip, EVENT_OBJECT_SELECTION, n); break; }
-        if (!s_tabs[i].pinned) ++n;                     // (its close button)
-    }
+    if (!s_tabs.empty()) acc_notify(s_strip, EVENT_OBJECT_SELECTION, g_activeTab);
 }

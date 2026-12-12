@@ -50,10 +50,9 @@ const UINT WM_VIS_FAILED = WM_APP + 46;     // the visualizations can't be drawn
 const UINT WM_PLAYLIST_FAILED = WM_APP + 47;    // to the message window, lParam: std::wstring* (the file)
 const UINT WM_RENAME_DONE = WM_APP + 48;    // a tab's name edited: wParam 1 taken, 0 not; lParam: the box
 // WM_COPYDATA: 'EPP1' play, 'EPP2' queue, 'EPP3' view (the first path: the picture to show),
-// 'EPP4' opened by its file type (play; queued after one opened a moment before: Explorer
-// opens each of the files selected in a process of its own)
+// 'EPP4' opened by its file type (also opens a new playback tab)
 const ULONG_PTR kCopyPlay = 0x45505031, kCopyEnqueue = 0x45505032, kCopyView = 0x45505033, kCopyOpen = 0x45505034;
-const ULONGLONG kOpenTogetherMs = 2500;     // files opened this close together: one queue
+const ULONG_PTR kCopyBackground = 0x80000000u;
 const UINT_PTR TIMER_POSITION = 1, TIMER_SKIP = 2, TIMER_HIDE_BAR = 3, TIMER_SPECTRUM = 4, TIMER_LEVEL = 5, TIMER_SUBS = 6, TIMER_ANIM = 7;
 const UINT_PTR TIMER_KEEP = 8;              // the queues kept a moment after a change
 const UINT kKeepDelayMs = 1000;
@@ -90,7 +89,7 @@ struct QueueTab {
     PlayQueue q;
     int top = 0;                    // the list's first row shown, as it was left
     unsigned id = 0;                // (never another tab's, in this process)
-    unsigned playedGen = 0;         // the request to play (OpenOrder::gen) its queue was last replaced by
+    bool starter = false;           // the default empty queue when there was no saved session
 };
 
 struct Player {
@@ -206,7 +205,6 @@ struct Player {
 Player* s_p = nullptr;
 OpenOrder s_order;                  // requests to play or add made in this process (OpenJob)
 HWND s_msg = nullptr;               // the module's message window (results of its threads)
-ULONGLONG s_lastOpen = 0;           // when a file was last opened by its type (kCopyOpen)
 
 int px(int v) { return MulDiv(v, s_p ? s_p->dpi : 96, 96); }
 
@@ -1070,27 +1068,10 @@ void queue_changed(Player& p) {
     keep_soon(p);
 }
 
-// into the queue shown. `start`: the entry to begin with (a picture viewed: its folder's
-// pictures from it)
-// (`into`: that tab's queue; else the one shown)
-void add(Player& p, const std::vector<std::wstring>& paths, bool enqueue, const std::wstring& start = {}, QueueTab* into = nullptr) {
-    if (paths.empty()) return;
+// Append to the queue chosen when the request was made, or to the current queue on startup.
+void enqueue_paths(Player& p, const std::vector<std::wstring>& paths, QueueTab* into) {
     QueueTab* tab = into ? into : p.tabs[(size_t)p.shown].get();
-    if (!enqueue) {
-        tags_forget();
-        set_playing(p, tab);                // (what played before stops: this plays)
-        tab->playedGen = s_order.gen;
-        p.q->replace(paths);
-        if (!start.empty())
-            for (int i = 0; i < p.q->size(); ++i)
-                if (p.q->at(i).path == start) { p.q->set_current(i); break; }
-        p.failsInRow = 0;
-        queue_changed(p);
-        tags_read(*p.q, 0);
-        // (a picture is shown, not run as a slide show: Play starts that)
-        play_index(p, p.q->current(), !image_current(p));
-        return;
-    }
+    tab->starter = false;
     bool idle = !loaded(p);
     int first = tab->q.append(paths);
     queue_changed(p);
@@ -1203,6 +1184,30 @@ void new_tab(Player& p) {
     add_tab(p, p.shown + 1, {});
     show_tab(p, p.shown + 1);
     SetFocus(IsWindowVisible(p.list) ? p.list : p.wnd);
+}
+
+void open_queue(Player& p, const std::vector<std::wstring>& paths, const std::wstring& start, bool activate) {
+    int index = p.shown;
+    QueueTab* tab = p.tabs[(size_t)index].get();
+    if (p.tabs.size() != 1 || !tab->starter || !tab->q.empty() || p.renaming == tab)
+        tab = add_tab(p, ++index, {});
+    tab->starter = false;
+    tab->q.replace(paths);           // the new tab or an unused starter, both empty
+    if (!start.empty())
+        for (int i = 0; i < tab->q.size(); ++i)
+            if (tab->q.at(i).path == start) { tab->q.set_current(i); break; }
+    tags_read(tab->q, 0);
+    if (!activate) {
+        layout_tabs(p);
+        invalidate_row(p);
+        keep_soon(p);
+        return;
+    }
+    set_playing(p, tab);
+    show_tab(p, index);
+    p.failsInRow = 0;
+    // A picture opens at the requested file. Play starts the slide show.
+    play_index(p, p.q->current(), !image_current(p));
 }
 
 // its queue goes (playing: the playback stops). The last one: the window closes (as the
@@ -1389,6 +1394,7 @@ void end_rename(Player& p, bool take) {
         name = a == std::wstring::npos ? std::wstring() : name.substr(a, z - a + 1);
         if (!name.empty() && name != p.renaming->name) {
             p.renaming->name = name;
+            p.renaming->starter = false;
             keep_soon(p);
         }
     }
@@ -1483,7 +1489,7 @@ void restore_queues(Player& p) {
         t->q.set_current(qs.current);
         t->top = std::max(0, qs.current - 3);    // (the list where its current entry is)
     }
-    if (p.tabs.empty()) add_tab(p, 0, {});
+    if (p.tabs.empty()) add_tab(p, 0, {})->starter = true;
     p.shown = std::clamp(s.active, 0, (int)p.tabs.size() - 1);
     p.playing = p.tabs[(size_t)p.shown].get();
     p.q = &p.playing->q;
@@ -1943,14 +1949,14 @@ void flush_parked() {
 }
 
 OpenJob* new_job(bool enqueue) {
-    if (!enqueue) {                         // (adds waiting for an earlier play: theirs comes no more)
+    if (!enqueue) {                         // pending adds with no tab go before the next open
         s_order.gone(s_order.gen);
         flush_parked();
     }
     auto* job = new OpenJob;
     job->enqueue = enqueue;
     job->gen = s_order.request(enqueue);
-    if (s_p && s_p->shown < (int)s_p->tabs.size()) job->tab = s_p->tabs[(size_t)s_p->shown]->id;
+    if (enqueue && s_p && s_p->shown < (int)s_p->tabs.size()) job->tab = s_p->tabs[(size_t)s_p->shown]->id;
     return job;
 }
 
@@ -1964,7 +1970,8 @@ void drop_job(OpenJob* job) {
 bool create_player(bool activate);
 
 // `opened`: a file opened by its type (kCopyOpen)
-bool hand_over(const std::vector<std::wstring>& paths, bool enqueue, const std::wstring& start, bool opened = false) {
+bool hand_over(const std::vector<std::wstring>& paths, bool enqueue, const std::wstring& start,
+               bool opened = false, bool background = false) {
     HWND other = FindWindowW(player_class().c_str(), nullptr);
     if (!other) return false;
     DWORD pid = 0;
@@ -1980,46 +1987,55 @@ bool hand_over(const std::vector<std::wstring>& paths, bool enqueue, const std::
         all.push_back(t.empty() ? path : path + L'\t' + t);
     }
     std::wstring data = pack_paths(all);
-    COPYDATASTRUCT cd{ view ? kCopyView : enqueue ? kCopyEnqueue : opened ? kCopyOpen : kCopyPlay,
-                       (DWORD)(data.size() * sizeof(wchar_t)), (void*)data.data() };
+    ULONG_PTR command = view ? kCopyView : enqueue ? kCopyEnqueue : opened ? kCopyOpen : kCopyPlay;
+    if (background) command |= kCopyBackground;
+    COPYDATASTRUCT cd{ command, (DWORD)(data.size() * sizeof(wchar_t)), (void*)data.data() };
     DWORD_PTR ok = 0;
     if (!SendMessageTimeoutW(other, WM_COPYDATA, 0, (LPARAM)&cd, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &ok) || !ok)
         return false;
-    if (!enqueue) {                    // (this process is the foreground one: it may hand that on)
+    if (!enqueue && !background) {     // (this process is the foreground one: it may hand that on)
         if (IsIconic(other)) ShowWindowAsync(other, SW_RESTORE);
         SetForegroundWindow(other);
     }
     return true;
 }
 
-void deliver(const std::vector<std::wstring>& paths, bool enqueue, const std::wstring& start = {}, QueueTab* into = nullptr) {
-    if (paths.empty()) { MessageBeep(MB_ICONASTERISK); return; }
+void deliver(const std::vector<std::wstring>& paths, bool enqueue, const std::wstring& start, QueueTab* into, bool background) {
     if (!s_p) {
-        if (hand_over(paths, enqueue, start)) return;
-        if (!create_player(!enqueue)) return;
-    } else if (!enqueue) {
+        if (hand_over(paths, enqueue, start, false, background)) return;
+        if (!create_player(!enqueue && !background)) return;
+    } else if (!enqueue && !background) {
         if (IsIconic(s_p->wnd)) ShowWindow(s_p->wnd, SW_RESTORE);
         SetForegroundWindow(s_p->wnd);
     }
-    add(*s_p, paths, enqueue, start, into);
+    if (enqueue) enqueue_paths(*s_p, paths, into);
+    else open_queue(*s_p, paths, start, !background);
 }
 
 // (and deleted)
 void deliver_job(OpenJob* job) {
+    if (job->paths.empty()) { drop_job(job); MessageBeep(MB_ICONASTERISK); return; }
     QueueTab* into = nullptr;
     if (job->tab && s_p)
         for (auto& t : s_p->tabs)
             if (t->id == job->tab) into = t.get();
-    OpenOrder::Then then = s_order.ready(job->enqueue, job->gen, job->tab != 0, into != nullptr, into ? into->playedGen : 0);
+    OpenOrder::Then then = s_order.ready(job->enqueue, job->gen, job->tab != 0, into != nullptr);
     if (then == OpenOrder::Then::Wait) { s_parked.push_back(job); return; }
     std::unique_ptr<OpenJob> j(job);
-    if (then == OpenOrder::Then::Do) deliver(j->paths, j->enqueue, j->start, into);
+    if (then == OpenOrder::Then::Do || then == OpenOrder::Then::Background)
+        deliver(j->paths, j->enqueue, j->start, into, then == OpenOrder::Then::Background);
     if (!j->enqueue) flush_parked();
 }
 
 LRESULT CALLBACK msg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_PLAYER_OPEN) {
-        deliver_job(reinterpret_cast<OpenJob*>(lp));
+        auto* job = reinterpret_cast<OpenJob*>(lp);
+        if (wp == kCopyBackground) {
+            std::unique_ptr<OpenJob> background(job);
+            deliver(background->paths, false, background->start, nullptr, true);
+        } else {
+            deliver_job(job);
+        }
         return 0;
     }
     if (msg == WM_QUEUE_INFO) { tags_apply(); return 0; }
@@ -4304,18 +4320,14 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_COPYDATA: {
             // another Explorer Plus process hands over its files
             auto* cd = (COPYDATASTRUCT*)lp;
-            if (!cd || (cd->dwData != kCopyPlay && cd->dwData != kCopyEnqueue && cd->dwData != kCopyView &&
-                        cd->dwData != kCopyOpen) ||
-                cd->cbData % sizeof(wchar_t) || cd->cbData > (64u << 20))
+            if (!cd || !cd->lpData || cd->cbData % sizeof(wchar_t) || cd->cbData > (64u << 20)) return FALSE;
+            ULONG_PTR command = cd->dwData & ~kCopyBackground;
+            bool enqueue = command == kCopyEnqueue;
+            bool background = (cd->dwData & kCopyBackground) != 0;
+            if (command != kCopyPlay && command != kCopyView && command != kCopyOpen && (!enqueue || background))
                 return FALSE;
-            bool enqueue = cd->dwData == kCopyEnqueue;
-            if (cd->dwData == kCopyOpen) {          // (several files opened at once: queued after the first)
-                ULONGLONG now = GetTickCount64();
-                enqueue = s_lastOpen && now - s_lastOpen < kOpenTogetherMs;
-                s_lastOpen = now;
-            }
-            auto* job = new_job(enqueue);
-            bool view = cd->dwData == kCopyView;    // (the first path: the picture to begin with)
+            auto* job = background ? new OpenJob : new_job(enqueue);
+            bool view = command == kCopyView;      // (the first path: the picture to begin with)
             // (one path at a time, up to the cap: a huge payload isn't all materialised)
             const wchar_t* c = (const wchar_t*)cd->lpData;
             const wchar_t* end = c + cd->cbData / sizeof(wchar_t);
@@ -4336,7 +4348,12 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 c = z + (z < end ? 1 : 0);
             }
             // (played after the sender's call returns: it waits meanwhile)
-            if (job->paths.empty() || !PostMessageW(msg_window(), WM_PLAYER_OPEN, 0, (LPARAM)job)) { drop_job(job); return FALSE; }
+            if (job->paths.empty() ||
+                !PostMessageW(msg_window(), WM_PLAYER_OPEN, background ? kCopyBackground : 0, (LPARAM)job)) {
+                if (background) delete job;
+                else drop_job(job);
+                return FALSE;
+            }
             return TRUE;
         }
         case WM_DROPFILES: {
@@ -4596,8 +4613,7 @@ bool player_open_file(const std::wstring& path) {
                          : L"Explorer Plus can't play\n";
         MessageBoxW(nullptr, (why + path).c_str(), L"Explorer Plus", MB_OK | MB_ICONINFORMATION);
     } else if (!hand_over(paths, false, start, true) && create_player(true)) {
-        s_lastOpen = GetTickCount64();
-        OpenJob* job = new_job(false);          // (what was asked before it: this plays instead)
+        OpenJob* job = new_job(false);
         job->paths = std::move(paths);
         job->start = start;
         deliver_job(job);

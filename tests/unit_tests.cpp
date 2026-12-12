@@ -318,38 +318,34 @@ static void text_file_saves() {
 static void open_order() {
     using T = OpenOrder::Then;
     OpenOrder o;
-    // a slow folder played, then a file: the file plays, the folder (ready after) doesn't
+    // Every open gets a tab, and the most recently requested ready tab plays.
     unsigned slow = o.request(false), file = o.request(false);
-    CHECK(o.ready(false, file, true, true, 0) == T::Do);
-    CHECK(o.ready(false, slow, true, true, 0) == T::Drop);
-    // added to tab A, played over in A by a request made after it: not added to what plays now
-    unsigned add = o.request(true);
+    CHECK(o.ready(false, file, true, true) == T::Do);
+    CHECK(o.ready(false, slow, true, true) == T::Background);
+    slow = o.request(false);
+    file = o.request(false);
+    o.gone(file);
+    CHECK(o.ready(false, slow, true, true) == T::Do);
+    // A targeted add can finish before or after a new tab opens, while its target exists.
     unsigned play = o.request(false);
-    CHECK(o.ready(false, play, true, true, 0) == T::Do);
-    CHECK(o.ready(true, add, true, true, play) == T::Drop);
-    // ... played over by one made before it: added (to the tab it was asked for in)
-    add = o.request(true);
-    CHECK(o.ready(true, add, true, true, play) == T::Do);
-    // its tab closed meanwhile: nowhere to go
-    CHECK(o.ready(true, o.request(true), true, false, 0) == T::Drop);
-    // an add asked for after a play still being listed waits for it, then goes
+    unsigned add = o.request(true);
+    CHECK(o.ready(true, add, true, true) == T::Do);
+    CHECK(o.ready(false, play, true, true) == T::Do);
+    CHECK(o.ready(true, add, true, true) == T::Do);
+    CHECK(o.ready(true, add, true, false) == T::Drop);
+    // If there was no player yet, an add waits for the pending open.
     play = o.request(false);
     add = o.request(true);
-    CHECK(o.ready(true, add, true, true, 0) == T::Wait);
-    CHECK(o.ready(false, play, true, true, 0) == T::Do);
-    CHECK(o.ready(true, add, true, true, play) == T::Do);
-    // ... or the play comes to nothing
+    CHECK(o.ready(true, add, false, false) == T::Wait);
+    CHECK(o.ready(false, play, false, false) == T::Do);
+    CHECK(o.ready(true, add, false, false) == T::Do);
     play = o.request(false);
     add = o.request(true);
-    CHECK(o.ready(true, add, true, true, 0) == T::Wait);
+    CHECK(o.ready(true, add, false, false) == T::Wait);
     o.gone(play);
-    CHECK(o.ready(true, add, true, true, 0) == T::Do);
-    // no player when asked: added unless something was played since
-    add = o.request(true);
-    CHECK(o.ready(true, add, false, false, 0) == T::Do);
-    add = o.request(true);
-    o.ready(false, o.request(false), true, true, 0);
-    CHECK(o.ready(true, add, false, false, 0) == T::Drop);
+    CHECK(o.ready(true, add, false, false) == T::Do);
+    CHECK(o.ready(false, o.request(false), false, false) == T::Do);
+    CHECK(o.ready(true, add, false, false) == T::Drop);
 }
 
 static void command_line_round_trip() {
@@ -585,6 +581,32 @@ static void shapes() {
     CHECK(shape_resize(s, 0, 150, 70, false) == 4 && s.x0 == 100 && s.x1 == 150 && s.y0 == 50 && s.y1 == 70);
     shape_span(s, 0, 0, 100, 50, false);
     CHECK(shape_resize(s, 4, 80, 20, true) == 4 && s.x1 == 80 && s.y1 == 80);
+
+    Shape arrow;
+    arrow.kind = ShapeKind::Arrow;
+    shape_span(arrow, 100, 80, 20, 20, false);
+    CHECK(arrow.x0 == 100 && arrow.y0 == 80 && arrow.x1 == 20 && arrow.y1 == 20);
+    CHECK(shape_handle_count(arrow) == 2 && shape_handle_at(arrow, 100, 80, 2) == 0 &&
+          shape_handle_at(arrow, 20, 20, 2) == 1 && shape_handle_at(arrow, 60, 50, 2) == -1);
+    CHECK(shape_hit(arrow, 60, 50, 0) && !shape_hit(arrow, 60, 25, 0));
+    CHECK(shape_resize(arrow, 1, 150, 80, false) == 1 && arrow.x0 == 100 && arrow.x1 == 150);
+    CHECK(shape_hit(arrow, 135, 87, 0) && shape_hit(arrow, 135, 73, 0) && !shape_hit(arrow, 145, 87, 0));
+    CHECK(shape_resize(arrow, 0, 100, 70, true) == 0 && std::abs(arrow.y0 - 80) < 1e-9 &&
+          arrow.x0 < 100 && arrow.x1 == 150);
+    shape_move(arrow, -10, 5);
+    CHECK(shape_handle_at(arrow, 140, 85, 0) == 1);
+    shape_span(arrow, 10, 10, 10, 10, false);
+    CHECK(shape_arrow_head(arrow).shaftWidth == 0 && !shape_hit(arrow, 100, 100, 0));
+
+    Shape stroke = shape_stroke({{10, 10}, {40, 10}, {40, 35}});
+    CHECK(shape_hit(stroke, 20, 10, 0) && shape_hit(stroke, 40, 25, 0));
+    CHECK(!shape_hit(stroke, 20, 22, 0) && shape_handle_count(stroke) == 0);
+    const Shape original = stroke;
+    shape_move(stroke, 50, -5);
+    CHECK(stroke.points == original.points && shape_hit(stroke, 70, 5, 0));
+    CHECK(!shape_hit(stroke, 20, 10, 0) && shape_hit(original, 20, 10, 0));
+    CHECK(shape_hit(shape_stroke({{4, 8}}), 4, 8, 0));
+    CHECK(!shape_hit(shape_stroke({}), 0, 0, 0));
 }
 
 static std::vector<std::wstring> names(int n, int from = 0) {

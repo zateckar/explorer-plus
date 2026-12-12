@@ -1,12 +1,11 @@
 #pragma once
 
-// The player's requests to play or add, carried out as if at once though their files may come
-// later (a folder listed on a thread): a later request to play supersedes an earlier one still
-// being listed; an add goes to the tab shown when it was asked for, and not into a queue played
-// over by a request made after it; adds asked for after a play still being listed wait for it.
-// Pure: unit-tested.
+// Each open gets a tab, even when folder enumeration finishes out of order. An older
+// open that finishes late leaves the newer tab playing. Adds target the tab shown
+// when requested, or wait for the pending open if there was no player yet.
 struct OpenOrder {
     unsigned gen = 0;               // requests to play made
+    unsigned played = 0;            // newest completed open
     bool pending = false;           // the latest of them is still being listed
 
     // a request made now: its number (a play: its own; an add: the play before it)
@@ -18,18 +17,16 @@ struct OpenOrder {
         return gen;
     }
 
-    enum class Then { Do, Drop, Wait };
-    // a request's files known (`g`: its number). `tab`: the tab it was asked for in is known
-    // (else there was no player); then `tabThere`, and `tabPlayed`: the request that last played
-    // into it. A play done (or dropped as its own) is no longer pending: what waits, may go.
-    Then ready(bool enqueue, unsigned g, bool tab, bool tabThere, unsigned tabPlayed) {
+    enum class Then { Do, Background, Drop, Wait };
+    Then ready(bool enqueue, unsigned g, bool tab, bool tabThere) {
         if (!enqueue) {
-            if (g != gen) return Then::Drop;                // a later one plays instead
-            pending = false;
+            if (g == gen) pending = false;
+            if (g < played) return Then::Background;
+            played = g;
             return Then::Do;
         }
+        if (tab) return tabThere ? Then::Do : Then::Drop;
         if (pending && g == gen) return Then::Wait;         // after a play still being listed
-        if (tab) return tabThere && tabPlayed <= g ? Then::Do : Then::Drop;
         return g == gen ? Then::Do : Then::Drop;            // (no player then: one played since)
     }
 

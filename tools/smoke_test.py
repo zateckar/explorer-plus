@@ -1405,7 +1405,15 @@ saved = raw.decode('utf-16', 'replace') if raw[:2] == b'\xff\xfe' else raw.decod
 check('the player\'s place is saved', 'playerW=' in saved)
 check('the visualization chosen is remembered', 'playerVisual=1' in saved)
 kept = open(queues_ini, 'rb').read().decode('utf-16', 'replace') if os.path.exists(queues_ini) else ''
-check('the play queue is kept for next time', '[queue1]' in kept and 'b.png' in kept, kept[:200])
+sound_queue, separator, picture_queue = kept.partition('[queue2]')
+def kept_paths(section):
+    pairs = (line.split('=', 1) for line in section.splitlines() if '=' in line)
+    return [os.path.basename(value.split('\t', 1)[0]) for key, value in pairs if key.isdigit()]
+check('View starts a new tab and preserves the earlier queue',
+      bool(separator) and '[queue1]' in sound_queue
+      and sorted(kept_paths(sound_queue)) == ['one.wav', 'one.wav', 'two.wav', 'two.wav']
+      and kept_paths(picture_queue) == ['a.png', 'b.png', 'c.png'],
+      kept[:800])
 
 failed = [n for n, ok in results if not ok]
 if failed and os.path.exists(events):

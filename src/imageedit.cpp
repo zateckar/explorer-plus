@@ -22,7 +22,7 @@ namespace gp = Gdiplus;
 const wchar_t kClass[] = L"ExplorerPlusEditor";
 const UINT WM_TEXT_DONE = WM_APP + 60;      // the text box is done: wParam 1 keep, 0 drop the change
 
-enum class Tool { Select, Rect, Ellipse, Text };
+enum class Tool { Select, Rect, Ellipse, Arrow, Freehand, Text };
 
 const COLORREF kColors[] = {
     RGB(232, 17, 35), RGB(247, 99, 12), RGB(255, 196, 0), RGB(16, 137, 62),
@@ -36,7 +36,7 @@ const int kSizes[] = { 12, 16, 20, 24, 32, 40, 48, 64, 80, 96, 128 };
 
 // the toolbar's buttons
 enum Btn : int {
-    B_SELECT, B_RECT, B_ELLIPSE, B_TEXT,
+    B_SELECT, B_RECT, B_ELLIPSE, B_ARROW, B_FREEHAND, B_TEXT,
     B_COLOR,                                    // .. + kColorCount - 1
     B_MORE = B_COLOR + kColorCount,
     B_FILL, B_WIDTH, B_SIZE,
@@ -77,7 +77,8 @@ struct Editor {
     double unit = 1;                // kWidths / kSizes times this
     double width = 4, textSize = 24;
     // the mouse
-    enum class Drag { None, New, Move, Resize, Button } drag = Drag::None;
+    enum class Drag { None, New, Stroke, Move, Resize, Button } drag = Drag::None;
+    std::vector<ShapePoint> stroke;   // the freehand stroke still being drawn
     double ax = 0, ay = 0;          // where it started (picture pixels)
     int handle = -1;
     Shape before;                   // the selected object as the drag found it
@@ -138,8 +139,53 @@ void measure_text(Shape& s) {
     ReleaseDC(nullptr, dc);
 }
 
+void draw_arrow(gp::Graphics& g, const Shape& s, gp::Color color) {
+    auto [left, right, shaftWidth] = shape_arrow_head(s);
+    if (shaftWidth == 0) return;
+    gp::PointF tip((gp::REAL)s.x1, (gp::REAL)s.y1);
+    double bx = (left.x + right.x) / 2, by = (left.y + right.y) / 2;
+    double dx = s.x1 - bx, dy = s.y1 - by;
+    double overlap = shaftWidth / (2 * std::hypot(dx, dy));
+    gp::Pen shaft(color, (gp::REAL)shaftWidth);
+    g.DrawLine(&shaft, (gp::REAL)s.x0, (gp::REAL)s.y0,
+               (gp::REAL)(bx + dx * overlap), (gp::REAL)(by + dy * overlap));
+    gp::PointF head[] = { tip, { (gp::REAL)left.x, (gp::REAL)left.y }, { (gp::REAL)right.x, (gp::REAL)right.y } };
+    gp::SolidBrush fill(color);
+    g.FillPolygon(&fill, head, ARRAYSIZE(head));
+}
+
+void draw_stroke(gp::Graphics& g, const std::vector<ShapePoint>& points, ShapePoint offset,
+                 gp::Color color, double width) {
+    if (points.empty()) return;
+    if (points.size() == 1) {
+        gp::SolidBrush dot(color);
+        auto p = points.front();
+        g.FillEllipse(&dot, (gp::REAL)(p.x + offset.x - width / 2),
+                      (gp::REAL)(p.y + offset.y - width / 2), (gp::REAL)width, (gp::REAL)width);
+        return;
+    }
+    std::vector<gp::PointF> line;
+    line.reserve(points.size());
+    for (const auto& p : points) line.emplace_back((gp::REAL)(p.x + offset.x), (gp::REAL)(p.y + offset.y));
+    gp::Pen pen(color, (gp::REAL)width);
+    pen.SetStartCap(gp::LineCapRound);
+    pen.SetEndCap(gp::LineCapRound);
+    pen.SetLineJoin(gp::LineJoinRound);
+    g.DrawLines(&pen, line.data(), (INT)line.size());
+}
+
+bool can_fill(ShapeKind kind) { return kind == ShapeKind::Rect || kind == ShapeKind::Ellipse; }
+
 void draw_shape(gp::Graphics& g, const Shape& s) {
     gp::Color c = gcolor(s.color);
+    if (s.kind == ShapeKind::Arrow) {
+        draw_arrow(g, s, c);
+        return;
+    }
+    if (s.kind == ShapeKind::Stroke) {
+        if (s.points) draw_stroke(g, *s.points, s.offset, c, s.width);
+        return;
+    }
     if (s.kind == ShapeKind::Text) {
         gp::Font f(&text_family(), (gp::REAL)s.size, gp::FontStyleRegular, gp::UnitPixel);
         gp::SolidBrush b(c);
@@ -407,7 +453,10 @@ void select(Editor& e, int i) {
         const Shape& s = e.shapes[e.sel];
         e.color = s.color;
         if (s.kind == ShapeKind::Text) e.textSize = s.size;
-        else { e.fill = s.fill; e.width = s.width; }
+        else {
+            if (can_fill(s.kind)) e.fill = s.fill;
+            e.width = s.width;
+        }
     }
     e.nudging = false;
     invalidate_canvas(e);
@@ -453,7 +502,7 @@ void set_color(Editor& e, COLORREF c) {
 
 void set_fill(Editor& e, bool on) {
     e.fill = on;
-    if (e.sel >= 0 && !e.edit && e.shapes[e.sel].kind != ShapeKind::Text && e.shapes[e.sel].fill != on) {
+    if (e.sel >= 0 && !e.edit && can_fill(e.shapes[e.sel].kind) && e.shapes[e.sel].fill != on) {
         checkpoint(e);
         e.shapes[e.sel].fill = on;
         invalidate_canvas(e);
@@ -643,10 +692,13 @@ void end_text(Editor& e, bool keep) {
 // ------------------------------------------------------------------
 // the buttons from the left, copy and save at the right end; `compact`: narrower, for a narrow
 // window. Returns the width it needs.
-int layout_bar(Editor& e, int width, bool compact) {
+int layout_bar(const Editor& e, int width, bool compact, RECT* buttons) {
     int bh = px(e, 36), y = (e.barH - bh) / 2, x = px(e, 8);
     int tool = px(e, compact ? 32 : 40), sp = px(e, 2);
-    auto put = [&](int b, int wd) { e.btn[b] = { x, y, x + wd, y + bh }; x += wd + sp; };
+    auto put = [&](int b, int wd) {
+        if (buttons) buttons[b] = { x, y, x + wd, y + bh };
+        x += wd + sp;
+    };
     auto gap = [&] { x += px(e, compact ? 4 : 14); };
     for (int b = B_SELECT; b <= B_TEXT; ++b) put(b, tool);
     gap();
@@ -669,11 +721,17 @@ int layout_bar(Editor& e, int width, bool compact) {
     return need;
 }
 
+int min_width(const Editor& e) {
+    RECT frame{ 0, 0, layout_bar(e, 0, true, nullptr), 0 };
+    AdjustWindowRectExForDpi(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0, e.dpi);
+    return frame.right - frame.left;
+}
+
 void layout(Editor& e) {
     RECT rc{};
     GetClientRect(e.wnd, &rc);
     e.barH = px(e, 52);
-    if (layout_bar(e, rc.right, false) > rc.right) layout_bar(e, rc.right, true);
+    if (layout_bar(e, rc.right, false, e.btn) > rc.right) layout_bar(e, rc.right, true, e.btn);
     for (int b = 0; b < B_COUNT; ++b) {
         TTTOOLINFOW ti{ sizeof(ti) };
         ti.hwnd = e.wnd;
@@ -716,6 +774,12 @@ void make_view(Editor& e, int dw, int dh) {
 
 bool enabled(const Editor& e, int b) {
     switch (b) {
+        case B_FILL:
+            if (e.sel >= 0) {
+                ShapeKind kind = e.shapes[e.sel].kind;
+                return can_fill(kind) || kind == ShapeKind::Text;
+            }
+            return e.tool != Tool::Arrow && e.tool != Tool::Freehand;
         case B_UNDO: return !e.undo.empty();
         case B_REDO: return !e.redo.empty();
         case B_DELETE: return e.sel >= 0 && !e.edit;
@@ -728,8 +792,10 @@ bool toggled(const Editor& e, int b) {
         case B_SELECT: return e.tool == Tool::Select;
         case B_RECT: return e.tool == Tool::Rect;
         case B_ELLIPSE: return e.tool == Tool::Ellipse;
+        case B_ARROW: return e.tool == Tool::Arrow;
+        case B_FREEHAND: return e.tool == Tool::Freehand;
         case B_TEXT: return e.tool == Tool::Text;
-        case B_FILL: return e.fill;
+        case B_FILL: return enabled(e, b) && e.fill;
     }
     return false;
 }
@@ -744,7 +810,7 @@ void glyph(Editor& e, HDC dc, wchar_t g, const RECT& r, COLORREF c) {
     SelectObject(dc, of);
 }
 
-// the tools' pictures: an arrow, a rectangle, an ellipse (drawn: no glyph says them well)
+// the tools' icons
 void tool_icon(Editor& e, gp::Graphics& g, int b, const RECT& r, COLORREF c) {
     float cx = (r.left + r.right) / 2.0f, cy = (r.top + r.bottom) / 2.0f, u = (float)e.dpi / 96.0f;
     gp::Pen pen(gcolor(c), 1.4f * u);
@@ -758,6 +824,12 @@ void tool_icon(Editor& e, gp::Graphics& g, int b, const RECT& r, COLORREF c) {
         g.DrawRectangle(&pen, cx - 8 * u, cy - 6 * u, 16 * u, 12 * u);
     } else if (b == B_ELLIPSE) {
         g.DrawEllipse(&pen, cx - 8.5f * u, cy - 6.5f * u, 17 * u, 13 * u);
+    } else if (b == B_ARROW) {
+        Shape arrow;
+        arrow.kind = ShapeKind::Arrow;
+        arrow.width = 1.7 * u;
+        shape_span(arrow, cx - 7 * u, cy + 7 * u, cx + 7 * u, cy - 7 * u, false);
+        draw_arrow(g, arrow, gcolor(c));
     }
 }
 
@@ -792,15 +864,17 @@ void paint_bar(Editor& e, HDC dc, const RECT& rc) {
             continue;
         }
         switch (b) {
-            case B_SELECT: case B_RECT: case B_ELLIPSE: tool_icon(e, g, b, r, fg); break;
+            case B_SELECT: case B_RECT: case B_ELLIPSE: case B_ARROW: tool_icon(e, g, b, r, fg); break;
+            case B_FREEHAND: glyph(e, dc, L'\xE70F', r, fg); break;
             case B_TEXT: glyph(e, dc, L'\xE8D2', r, fg); break;
             case B_MORE: glyph(e, dc, L'\xE790', r, fg); break;
             case B_FILL: {                  // a square in the colour: filled or not
                 int d = px(e, 16);
                 RECT sq{ cx - d / 2, cy - d / 2, cx - d / 2 + d, cy - d / 2 + d };
-                COLORREF edge = e.color == c.layer ? c.text : e.color;
-                fill_rrect(dc, sq, px(e, 2), e.fill ? e.color : CLR_NONE, edge);
-                if (!e.fill) { InflateRect(&sq, -1, -1); fill_rrect(dc, sq, px(e, 2), CLR_NONE, edge); }
+                COLORREF edge = !en ? c.textDisabled : e.color == c.layer ? c.text : e.color;
+                bool fill = en && e.fill;
+                fill_rrect(dc, sq, px(e, 2), fill ? e.color : CLR_NONE, edge);
+                if (!fill) { InflateRect(&sq, -1, -1); fill_rrect(dc, sq, px(e, 2), CLR_NONE, edge); }
                 break;
             }
             case B_WIDTH: {                 // a line as thick as the width (its place among the choices)
@@ -861,24 +935,28 @@ void paint(Editor& e) {
         g.ScaleTransform((gp::REAL)e.k, (gp::REAL)e.k);
         for (int i = 0; i < (int)e.shapes.size(); ++i)
             if (!(e.edit && i == e.editing)) draw_shape(g, e.shapes[i]);
+        if (e.drag == Editor::Drag::Stroke) draw_stroke(g, e.stroke, {}, gcolor(e.color), e.width);
         g.ResetTransform();
         g.ResetClip();
         // the selected object: a frame, and the handles that resize it
         if (e.sel >= 0 && e.sel < (int)e.shapes.size() && !(e.edit && e.sel == e.editing)) {
             const Shape& s = e.shapes[e.sel];
-            bool text = s.kind == ShapeKind::Text;
-            double pad = text ? px(e, 4) : 0;
-            gp::RectF box((gp::REAL)(e.ox + s.x0 * e.k - pad), (gp::REAL)(e.oy + s.y0 * e.k - pad),
-                          (gp::REAL)((s.x1 - s.x0) * e.k + 2 * pad), (gp::REAL)((s.y1 - s.y0) * e.k + 2 * pad));
-            gp::Pen under(gp::Color(160, 255, 255, 255), 1.0f), dash(gcolor(c.accent), 1.0f);
-            dash.SetDashStyle(gp::DashStyleDash);
-            g.DrawRectangle(&under, box);
-            g.DrawRectangle(&dash, box);
-            if (!text) {
+            if (s.kind != ShapeKind::Arrow) {
+                double pad = s.kind == ShapeKind::Text ? px(e, 4) : 0;
+                if (s.kind == ShapeKind::Stroke) pad = px(e, 4) + s.width * e.k / 2;
+                gp::RectF box((gp::REAL)(e.ox + s.x0 * e.k - pad), (gp::REAL)(e.oy + s.y0 * e.k - pad),
+                              (gp::REAL)((s.x1 - s.x0) * e.k + 2 * pad), (gp::REAL)((s.y1 - s.y0) * e.k + 2 * pad));
+                gp::Pen under(gp::Color(160, 255, 255, 255), 1.0f), dash(gcolor(c.accent), 1.0f);
+                dash.SetDashStyle(gp::DashStyleDash);
+                g.DrawRectangle(&under, box);
+                g.DrawRectangle(&dash, box);
+            }
+            int handles = shape_handle_count(s);
+            if (handles > 0) {
                 gp::SolidBrush face(gp::Color(255, 255, 255, 255));
                 gp::Pen edge(gcolor(c.accent), 1.0f);
                 float hs = (float)px(e, 8);
-                for (int h = 0; h < kShapeHandles; ++h) {
+                for (int h = 0; h < handles; ++h) {
                     double hx, hy;
                     shape_handle_pos(s, h, hx, hy);
                     gp::RectF hr((gp::REAL)(e.ox + hx * e.k - hs / 2), (gp::REAL)(e.oy + hy * e.k - hs / 2), hs, hs);
@@ -922,7 +1000,7 @@ void on_down(Editor& e, int x, int y, bool dbl) {
     if (y < e.barH) {
         int b = bar_hit(e, pt);
         if (b >= 0 && enabled(e, b)) {
-            e.pressed = b;
+            e.hot = e.pressed = b;
             e.drag = Editor::Drag::Button;
             SetCapture(e.wnd);
             invalidate_bar(e);
@@ -933,6 +1011,14 @@ void on_down(Editor& e, int x, int y, bool dbl) {
     SetFocus(e.wnd);
     double X, Y;
     to_picture(e, x, y, X, Y);
+    if (e.tool == Tool::Freehand) {
+        if (X < 0 || Y < 0 || X >= e.w || Y >= e.h) return;
+        select(e, -1);
+        e.stroke = { { X, Y } };
+        e.drag = Editor::Drag::Stroke;
+        SetCapture(e.wnd);
+        return;
+    }
     double tol = px(e, 5) / e.k;
     if (e.sel >= 0) {                           // a handle of the one selected: resized
         int h = shape_handle_at(e.shapes[e.sel], X, Y, tol);
@@ -959,11 +1045,11 @@ void on_down(Editor& e, int x, int y, bool dbl) {
             e.sel = -1;
             begin_drag(e, Editor::Drag::New, X, Y);         // (the shapes before it: the undo step)
             Shape s;
-            s.kind = e.tool == Tool::Rect ? ShapeKind::Rect : ShapeKind::Ellipse;
+            s.kind = e.tool == Tool::Rect ? ShapeKind::Rect : e.tool == Tool::Ellipse ? ShapeKind::Ellipse : ShapeKind::Arrow;
             s.x0 = s.x1 = X;
             s.y0 = s.y1 = Y;
             s.color = e.color;
-            s.fill = e.fill;
+            s.fill = can_fill(s.kind) && e.fill;
             s.width = e.width;
             e.shapes.push_back(s);
             e.sel = (int)e.shapes.size() - 1;
@@ -987,6 +1073,14 @@ void on_move(Editor& e, int x, int y, bool shift) {
     }
     double X, Y;
     to_picture(e, x, y, X, Y);
+    if (e.drag == Editor::Drag::Stroke) {
+        const auto& last = e.stroke.back();
+        if (X != last.x || Y != last.y) {
+            e.stroke.push_back({ X, Y });
+            invalidate_canvas(e);
+        }
+        return;
+    }
     if (e.sel < 0) return;
     Shape s = e.before;
     switch (e.drag) {
@@ -1009,15 +1103,28 @@ void on_move(Editor& e, int x, int y, bool shift) {
     invalidate_canvas(e);
 }
 
-void end_drag(Editor& e, bool keep) {
+void end_drag(Editor& e, bool keep, int releasedButton = -1) {
     Editor::Drag d = e.drag;
     e.drag = Editor::Drag::None;
     if (GetCapture() == e.wnd) ReleaseCapture();
+    if (d == Editor::Drag::Stroke) {
+        if (keep) {
+            Shape s = shape_stroke(std::move(e.stroke));
+            s.color = e.color;
+            s.width = e.width;
+            checkpoint(e);
+            e.shapes.push_back(std::move(s));
+            select(e, (int)e.shapes.size() - 1);
+        }
+        e.stroke.clear();
+        invalidate_canvas(e);
+        return;
+    }
     if (d == Editor::Drag::Button) {
         int b = e.pressed;
         e.pressed = -1;
         invalidate_bar(e);
-        if (keep && b >= 0 && b == e.hot) menu_choice(e, b);
+        if (keep && b >= 0 && b == releasedButton) menu_choice(e, b);
         return;
     }
     if (d == Editor::Drag::None) return;
@@ -1027,7 +1134,7 @@ void end_drag(Editor& e, bool keep) {
         if (d == Editor::Drag::New) e.sel = -1;
     } else if (d == Editor::Drag::New) {
         const Shape& s = e.shapes[e.sel];
-        if ((s.x1 - s.x0) * e.k < 3 && (s.y1 - s.y0) * e.k < 3) {     // (a click: nothing drawn)
+        if (std::abs(s.x1 - s.x0) * e.k < 3 && std::abs(s.y1 - s.y0) * e.k < 3) {  // (a click: nothing drawn)
             e.shapes.pop_back();
             e.sel = -1;
         } else {
@@ -1052,7 +1159,10 @@ void set_cursor(Editor& e) {
         double tol = px(e, 5) / e.k;
         int h = e.drag == Editor::Drag::Resize ? e.handle
               : e.drag == Editor::Drag::None && e.sel >= 0 ? shape_handle_at(e.shapes[e.sel], X, Y, tol) : -1;
-        if (h >= 0) cur = h == 0 || h == 4 ? IDC_SIZENWSE : h == 2 || h == 6 ? IDC_SIZENESW : h == 1 || h == 5 ? IDC_SIZENS : IDC_SIZEWE;
+        if (h >= 0) {
+            if (e.shapes[e.sel].kind == ShapeKind::Arrow) cur = IDC_CROSS;
+            else cur = h == 0 || h == 4 ? IDC_SIZENWSE : h == 2 || h == 6 ? IDC_SIZENESW : h == 1 || h == 5 ? IDC_SIZENS : IDC_SIZEWE;
+        }
         else if (e.drag == Editor::Drag::Move) cur = IDC_SIZEALL;
         else if (e.tool == Tool::Select) cur = shapes_hit(e.shapes, X, Y, tol) >= 0 ? IDC_SIZEALL : IDC_ARROW;
         else if (e.tool == Tool::Text) cur = IDC_IBEAM;
@@ -1068,6 +1178,8 @@ void menu_choice(Editor& e, int b) {
         case B_SELECT: set_tool(e, Tool::Select); break;
         case B_RECT: set_tool(e, Tool::Rect); break;
         case B_ELLIPSE: set_tool(e, Tool::Ellipse); break;
+        case B_ARROW: set_tool(e, Tool::Arrow); break;
+        case B_FREEHAND: set_tool(e, Tool::Freehand); break;
         case B_TEXT: set_tool(e, Tool::Text); break;
         case B_MORE: {
             CHOOSECOLORW cc{ sizeof(cc) };
@@ -1110,6 +1222,7 @@ void menu_choice(Editor& e, int b) {
 }
 
 bool key(Editor& e, UINT vk) {
+    if (e.drag == Editor::Drag::Stroke && vk != VK_ESCAPE) return true;
     bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
     if (ctrl) {
         switch (vk) {
@@ -1129,8 +1242,10 @@ bool key(Editor& e, UINT vk) {
         case 'V': set_tool(e, Tool::Select); return true;
         case 'R': set_tool(e, Tool::Rect); return true;
         case 'E': set_tool(e, Tool::Ellipse); return true;
+        case 'A': set_tool(e, Tool::Arrow); return true;
+        case 'P': set_tool(e, Tool::Freehand); return true;
         case 'T': set_tool(e, Tool::Text); return true;
-        case 'F': set_fill(e, !e.fill); return true;
+        case 'F': if (enabled(e, B_FILL)) set_fill(e, !e.fill); return true;
         case VK_RETURN:
             if (e.sel >= 0 && e.shapes[e.sel].kind == ShapeKind::Text) begin_text(e, e.sel, 0, 0);
             return true;
@@ -1185,6 +1300,8 @@ const wchar_t* tip_text(int b) {
         case B_SELECT: return L"Select and move (V)";
         case B_RECT: return L"Rectangle (R) - Shift: square";
         case B_ELLIPSE: return L"Ellipse (E) - Shift: circle";
+        case B_ARROW: return L"Arrow (A)";
+        case B_FREEHAND: return L"Freehand (P)";
         case B_TEXT: return L"Text (T)";
         case B_MORE: return L"More colors";
         case B_FILL: return L"Fill with the color (F)";
@@ -1240,7 +1357,7 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_SIZE: layout(e); InvalidateRect(hwnd, nullptr, FALSE); return 0;
         case WM_GETMINMAXINFO: {
             auto* mm = (MINMAXINFO*)lp;
-            mm->ptMinTrackSize = { px(e, 800), px(e, 420) };      // (the bar, compact)
+            mm->ptMinTrackSize = { min_width(e), px(e, 420) };
             return 0;
         }
         case WM_ERASEBKGND: return 1;
@@ -1252,7 +1369,12 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             if (e.hot >= 0 && e.drag == Editor::Drag::None) { e.hot = -1; invalidate_bar(e); }
             return 0;
-        case WM_LBUTTONUP: end_drag(e, true); return 0;
+        case WM_LBUTTONUP: {
+            int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (e.drag == Editor::Drag::Stroke) on_move(e, x, y, false);
+            end_drag(e, true, bar_hit(e, { x, y }));
+            return 0;
+        }
         case WM_CAPTURECHANGED:
             if ((HWND)lp != hwnd && e.drag != Editor::Drag::None) end_drag(e, e.drag != Editor::Drag::Button);
             return 0;
@@ -1302,6 +1424,7 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
+            if (e.drag == Editor::Drag::Stroke) end_drag(e, true);
             if (can_close(e)) DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
@@ -1338,7 +1461,7 @@ bool open(Editor* e) {
     e->textSize = 24 * e->unit;
     s_editors.push_back(e);
     HWND w = CreateWindowExW(0, kClass, L"", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-                             800, 600, nullptr, nullptr, g_hinst, e);
+                             840, 600, nullptr, nullptr, g_hinst, e);
     if (!w) {
         s_editors.erase(std::remove(s_editors.begin(), s_editors.end(), e), s_editors.end());
         delete e;
@@ -1367,7 +1490,8 @@ bool open(Editor* e) {
     int ww = want.right - want.left, wh = want.bottom - want.top;
     int workW = work.right - work.left, workH = work.bottom - work.top;
     bool big = ww > workW || wh > workH;
-    ww = std::clamp(ww, std::min(px(*e, 960), workW * 9 / 10), workW * 9 / 10);   // (the whole bar)
+    int maxW = std::max(workW * 9 / 10, std::min(min_width(*e), workW));
+    ww = std::clamp(ww, std::min(px(*e, 960), maxW), maxW);
     wh = std::clamp(wh, std::min(px(*e, 480), workH), workH * 9 / 10);
     SetWindowPos(w, nullptr, work.left + (workW - ww) / 2, work.top + (workH - wh) / 2, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(w, big ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);

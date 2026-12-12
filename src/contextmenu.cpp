@@ -258,7 +258,7 @@ struct ShellEntry {
     HMENU sub = nullptr;            // (none on a remembered entry: see MenuCache)
     HBITMAP bmp = nullptr;          // the item's bitmap, else its check-mark one (7-Zip's logo)
     bool submenu = false;
-    bool isDefault = false, disabled = false;
+    bool isDefault = false, disabled = false, checked = false;
 };
 
 // a real bitmap, not 0 / HBMMENU_CALLBACK (-1) / the HBMMENU_* system glyphs (1..11);
@@ -277,7 +277,8 @@ static std::vector<ShellEntry> menu_entries(IContextMenu* cm, HMENU m, int from 
         mi.dwTypeData = text;
         mi.cch = ARRAYSIZE(text) - 1;
         if (!GetMenuItemInfoW(m, i, TRUE, &mi)) continue;
-        if (mi.fType & (MFT_SEPARATOR | MFT_OWNERDRAW) || !text[0]) continue;
+        if (mi.fType & MFT_SEPARATOR || !text[0]) continue;
+        if (!mi.hSubMenu && (mi.wID < kIdFirst || mi.wID > kIdLast)) continue;
         ShellEntry e;
         e.id = mi.wID;
         e.text = text;
@@ -288,6 +289,7 @@ static std::vector<ShellEntry> menu_entries(IContextMenu* cm, HMENU m, int from 
         else if (real_bitmap(mi.hbmpUnchecked)) e.bmp = mi.hbmpUnchecked;
         e.isDefault = (mi.fState & MFS_DEFAULT) != 0;
         e.disabled = (mi.fState & MFS_DISABLED) != 0;
+        e.checked = (mi.fState & MFS_CHECKED) != 0;
         out.push_back(std::move(e));
     }
     return out;
@@ -322,10 +324,13 @@ static FlyEntry fly_item(UINT id, const std::wstring& text, wchar_t glyph, const
 
 static FlyEntry fly_from(const ShellEntry& e, wchar_t glyph, const wchar_t* accel = L"", bool appIcon = false) {
     FlyEntry f = fly_item(e.id, e.text, glyph, accel);
+    if (f.accel.empty())
+        if (size_t tab = e.text.find(L'\t'); tab != std::wstring::npos) f.accel = e.text.substr(tab + 1);
     if (e.submenu) { f.kind = FlyEntry::Submenu; f.sub = e.sub; }   // (no sub yet: opens once the menu is built)
     if (appIcon && e.bmp) { f.bitmap = e.bmp; f.glyph = 0; }   // an app's own icon
     else if (!glyph) f.bitmap = e.bmp;
     f.disabled = e.disabled;
+    f.checked = e.checked;
     return f;
 }
 
@@ -407,7 +412,7 @@ static void fly_promoted(std::vector<FlyEntry>& list, const std::vector<ShellEnt
 
 // verbs from installed apps that Win11 lists in the compact menu
 static void fly_app_verbs(std::vector<FlyEntry>& list, const std::vector<ShellEntry>& items,
-                          const std::vector<const ShellEntry*>& used) {
+                          std::vector<const ShellEntry*>& used) {
     fly_separator(list);
     auto taken = [&](const ShellEntry* e) { return std::find(used.begin(), used.end(), e) != used.end(); };
     static const struct { const wchar_t* verb; wchar_t glyph; } kApp[] = {
@@ -415,10 +420,27 @@ static void fly_app_verbs(std::vector<FlyEntry>& list, const std::vector<ShellEn
         { L"rotate90", L'\xE7AD' }, { L"rotate270", L'\xE7AD' },
     };
     for (auto& a : kApp)
-        if (auto e = find_verb(items, a.verb); e && !taken(e)) list.push_back(fly_from(*e, a.glyph));
+        if (auto e = find_verb(items, a.verb); e && !taken(e)) {
+            list.push_back(fly_from(*e, a.glyph));
+            used.push_back(e);
+        }
     for (auto& e : items)
-        if (!taken(&e) && lower(e.verb) == L"runas" && lower(e.text).find(L"administrator") != std::wstring::npos)
+        if (!taken(&e) && lower(e.verb) == L"runas" && lower(e.text).find(L"administrator") != std::wstring::npos) {
             list.push_back(fly_from(e, L'\xE7EF'));
+            used.push_back(&e);
+        }
+}
+
+// Shell handlers supply localized labels and command IDs, and may omit canonical verbs.
+// Keep every remaining named action, including namespace-specific verbs and native submenus.
+static void fly_other_commands(std::vector<FlyEntry>& list, const std::vector<ShellEntry>& items,
+                               const std::vector<const ShellEntry*>& used) {
+    bool first = true;
+    for (auto& e : items) {
+        if (std::find(used.begin(), used.end(), &e) != used.end()) continue;
+        if (first) { fly_separator(list); first = false; }
+        list.push_back(fly_from(e, 0));
+    }
 }
 
 // what the app adds to an item menu: `folder` (Open in new tab / window), `media` (Play...),
@@ -479,6 +501,7 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
             break;
         }
     static const struct { const wchar_t* verb; wchar_t glyph; const wchar_t* accel; } kCore[] = {
+        { L"empty", L'\xE74D', L"" }, { L"manage", L'\xE713', L"" },
         { L"pintohome", L'\xE718', L"" }, { L"unpinfromhome", L'\xE77A', L"" },
         { L"pintohomefile", L'\xE734', L"" }, { L"unpinfromhomefile", L'\xE8D9', L"" },
         { L"PinToStartScreen", L'\xE718', L"" }, { L"copyaspath", L'\xE71B', L"Ctrl+Shift+C" },
@@ -490,6 +513,13 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
             used.push_back(e);
         }
     fly_app_verbs(list, items, used);
+    for (auto& b : kRow)
+        if (auto e = find_verb(items, b.verb)) used.push_back(e);
+    if (folder) {
+        if (auto e = find_verb(items, L"opennewtab")) used.push_back(e);
+        if (auto e = find_verb(items, L"opennewwindow")) used.push_back(e);
+    }
+    fly_other_commands(list, items, used);
     fly_finish(list);
 }
 
@@ -806,11 +836,13 @@ static std::vector<ShellEntry> numbered(const std::vector<ShellEntry>& entries) 
 
 // the built menu's id for an entry the compact menu showed (0: it has no such entry)
 static UINT built_id(const MenuJob& j, const ShellEntry& shown) {
-    for (auto& e : j.entries)
-        if (e.submenu == shown.submenu &&
-            (shown.verb.empty() ? e.verb.empty() && e.text == shown.text : lstrcmpiW(e.verb.c_str(), shown.verb.c_str()) == 0))
-            return e.id;
-    return 0;
+    UINT id = 0;
+    for (auto& e : j.entries) {
+        if (e.submenu || e.text != shown.text || lstrcmpiW(e.verb.c_str(), shown.verb.c_str()) != 0) continue;
+        if (id || e.disabled) return 0;    // a remembered choice must still be enabled and unambiguous
+        id = e.id;
+    }
+    return id;
 }
 
 static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE folderAbs,
@@ -881,16 +913,15 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         bool built = wait_menu(*job, have ? kWaitRemembered : kWaitFirst);
         perf_event("menu.wait", perf_now() - t0, built ? 1 : have ? 2 : 0);
         if (built && !job->menu) return;             // (no menu for these items)
-        shown = numbered(built ? job->entries : have ? known->second : std::vector<ShellEntry>{});
+        if (!built && have) shown = numbered(known->second);
         std::vector<FlyButton> row;
         std::vector<FlyEntry> list;
-        item_flyout(shown, app, icons, row, list);
+        item_flyout(built ? job->entries : shown, app, icons, row, list);
         FlyUpdate later;
         later.ready = job->ready;
         later.fill = [&](std::vector<FlyButton>& r, std::vector<FlyEntry>& l) {
             if (!job->menu) return false;
-            shown = numbered(job->entries);
-            item_flyout(shown, app, icons, r, l);
+            item_flyout(job->entries, app, icons, r, l);
             return true;
         };
         id = flyout_track(hwnd, pt, row, list, built ? nullptr : &later);
@@ -1069,7 +1100,6 @@ static void invoke_new_item(HWND hwnd, IContextMenu* cm, UINT id, POINT pt) {
 static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view, HMENU sort,
                       HMENU group, int shellFrom, HMENU newSub) {
     std::vector<FlyButton> row;
-    if (clipboard_has_files()) row.push_back({ IDM_EDIT_PASTE, L'\xE77F', L"Paste (Ctrl+V)" });
     std::vector<FlyEntry> list;
     auto sub = [&](HMENU h, const wchar_t* text, wchar_t glyph) {
         FlyEntry e = fly_item(0, text, glyph);
@@ -1079,6 +1109,9 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     };
     std::vector<ShellEntry> items;
     if (cm) items = menu_entries(cm, m, shellFrom);
+    auto paste = find_verb(items, L"paste");
+    if (paste) row.push_back({ paste->id, L'\xE77F', L"Paste (Ctrl+V)", paste->disabled });
+    else if (clipboard_has_files()) row.push_back({ IDM_EDIT_PASTE, L'\xE77F', L"Paste (Ctrl+V)" });
     std::vector<HICON> icons;
     std::vector<const ShellEntry*> used;
     fly_promoted(list, items, icons, used);
@@ -1088,12 +1121,22 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     list.push_back(fly_item(IDM_NAV_REFRESH, L"R&efresh", L'\xE72C'));
     if (newSub) {
         fly_separator(list);
-        sub(newSub, L"Ne&w", L'\xE710');
+        auto e = std::find_if(items.begin(), items.end(), [&](const ShellEntry& e) { return e.sub == newSub; });
+        if (e != items.end()) {
+            if (std::find(used.begin(), used.end(), &*e) == used.end()) {
+                list.push_back(fly_from(*e, L'\xE710'));
+                used.push_back(&*e);
+            }
+        } else sub(newSub, L"Ne&w", L'\xE710');
     }
     fly_separator(list);
-    if (auto e = find_verb(items, L"properties"); e && std::find(used.begin(), used.end(), e) == used.end())
+    if (auto e = find_verb(items, L"properties"); e && std::find(used.begin(), used.end(), e) == used.end()) {
         list.push_back(fly_from(*e, L'\xE90F', L"Alt+Enter"));
+        used.push_back(e);
+    }
     fly_app_verbs(list, items, used);
+    if (paste) used.push_back(paste);
+    fly_other_commands(list, items, used);
     fly_finish(list);
     UINT id = flyout_track(hwnd, pt, row, list);
     for (HICON ic : icons) DestroyIcon(ic);

@@ -19,6 +19,8 @@ struct Fly {
     std::vector<FlyEntry> entries;
     std::vector<wchar_t> keys;            // access key per entry (0: none)
     std::vector<RECT> btnRects, entryRects;
+    RECT entryArea{}, scrollUp{}, scrollDown{};
+    int scrollY = 0, scrollLimit = 0, wheelDelta = 0;
     int hotBtn = -1, hotEntry = -1;
     UINT result = 0;
     bool done = false, inSub = false, painted = false;
@@ -112,6 +114,28 @@ void layout(Fly& f, int* outW, int* outH) {
     *outH = y + pad;
 }
 
+RECT shown_rect(const Fly& f, int i) {
+    RECT r = f.entryRects[i];
+    OffsetRect(&r, 0, f.entryArea.top - f.entryRects.front().top - f.scrollY);
+    return r;
+}
+
+void scroll_to(Fly& f, int y) {
+    y = std::clamp(y, 0, f.scrollLimit);
+    if (y == f.scrollY) return;
+    f.scrollY = y;
+    f.subPending = -1;
+    KillTimer(f.hwnd, kTimerSub);
+    InvalidateRect(f.hwnd, nullptr, FALSE);
+}
+
+void reveal(Fly& f, int i) {
+    if (i < 0 || !f.scrollLimit) return;
+    RECT r = shown_rect(f, i);
+    if (r.top < f.entryArea.top) scroll_to(f, f.scrollY + r.top - f.entryArea.top);
+    else if (r.bottom > f.entryArea.bottom) scroll_to(f, f.scrollY + r.bottom - f.entryArea.bottom);
+}
+
 void draw_bitmap(HDC dc, HBITMAP hb, const RECT& box, COLORREF fg) {
     BITMAP bm{};
     if (!GetObjectW(hb, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return;
@@ -158,9 +182,12 @@ void paint(Fly& f, HDC dc, const RECT& rc) {
         RECT line{ 0, ly, rc.right, ly + 1 };
         fill_rect(dc, line, menu_border());
     }
+    int saved = SaveDC(dc);
+    IntersectClipRect(dc, f.entryArea.left, f.entryArea.top, f.entryArea.right, f.entryArea.bottom);
     for (size_t i = 0; i < f.entries.size(); ++i) {
         const FlyEntry& e = f.entries[i];
-        RECT r = f.entryRects[i];
+        RECT r = shown_rect(f, (int)i);
+        if (r.bottom <= f.entryArea.top || r.top >= f.entryArea.bottom) continue;
         if (e.kind == FlyEntry::Separator) {
             int my = (r.top + r.bottom) / 2;
             RECT line{ 0, my, rc.right, my + 1 };
@@ -183,20 +210,29 @@ void paint(Fly& f, HDC dc, const RECT& rc) {
         else if (e.bitmap) draw_bitmap(dc, e.bitmap, icon, fg);
         SelectObject(dc, e.bold ? ui_font_bold() : g_font);
         SetTextColor(dc, fg);
-        RECT t{ S(44), r.top, r.right - S(12), r.bottom };
-        DrawTextW(dc, e.text.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, g_font);
         int right = r.right - S(12);
         if (e.kind == FlyEntry::Submenu) {
             RECT chev{ right - S(16), r.top, right, r.bottom };
             draw_glyph(dc, L'\xE76C', chev, p.textSecondary, 10);
             right -= S(24);
         }
+        int textRight = right;
         if (!e.accel.empty()) {
+            SelectObject(dc, g_font);
+            textRight -= S(12) + text_width(dc, e.accel.c_str());
             SetTextColor(dc, e.disabled ? p.textDisabled : p.textSecondary);
             RECT a{ S(44), r.top, right, r.bottom };
             DrawTextW(dc, e.accel.c_str(), -1, &a, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         }
+        SelectObject(dc, e.bold ? ui_font_bold() : g_font);
+        SetTextColor(dc, fg);
+        RECT t{ S(44), r.top, textRight, r.bottom };
+        DrawTextW(dc, e.text.c_str(), -1, &t, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    RestoreDC(dc, saved);
+    if (f.scrollLimit) {
+        draw_glyph(dc, L'\xE70E', f.scrollUp, f.scrollY > 0 ? p.text : p.textDisabled, 10);
+        draw_glyph(dc, L'\xE70D', f.scrollDown, f.scrollY < f.scrollLimit ? p.text : p.textDisabled, 10);
     }
 }
 
@@ -282,9 +318,10 @@ void open_sub(Fly& f, int i) {
     f.subPending = -1;
     for (;;) {
         if (i < 0 || i >= (int)f.entries.size() || f.entries[i].kind != FlyEntry::Submenu || !f.entries[i].sub) return;
+        reveal(f, i);
         set_hot(f, -1, i);
         UpdateWindow(f.hwnd);
-        RECT r = f.entryRects[i];
+        RECT r = shown_rect(f, i);
         MapWindowPoints(f.hwnd, nullptr, (POINT*)&r, 2);
         TPMPARAMS tp{ sizeof(tp) };
         GetWindowRect(f.hwnd, &tp.rcExclude);         // open beside the flyout, never over it
@@ -341,8 +378,11 @@ void hit(Fly& f, POINT pt, int* btn, int* entry) {
     *btn = *entry = -1;
     for (size_t i = 0; i < f.btnRects.size(); ++i)
         if (PtInRect(&f.btnRects[i], pt)) *btn = (int)i;
-    for (size_t i = 0; i < f.entryRects.size(); ++i)
-        if (PtInRect(&f.entryRects[i], pt) && f.entries[i].kind != FlyEntry::Separator) *entry = (int)i;
+    if (!PtInRect(&f.entryArea, pt)) return;
+    for (size_t i = 0; i < f.entryRects.size(); ++i) {
+        RECT r = shown_rect(f, (int)i);
+        if (PtInRect(&r, pt) && f.entries[i].kind != FlyEntry::Separator) *entry = (int)i;
+    }
 }
 
 int next_entry(Fly& f, int from, int dir) {
@@ -357,22 +397,22 @@ int next_entry(Fly& f, int from, int dir) {
 
 void on_key(Fly& f, WPARAM vk) {
     int nb = (int)f.row.size();
+    auto highlight = [&](int i) { reveal(f, i); set_hot(f, -1, i); };
     switch (vk) {
         case VK_ESCAPE: finish(f, 0); return;
         case VK_DOWN:
-            if (f.hotBtn >= 0) set_hot(f, -1, next_entry(f, -1, +1));
-            else set_hot(f, -1, next_entry(f, f.hotEntry, +1));
+            highlight(next_entry(f, f.hotBtn >= 0 ? -1 : f.hotEntry, +1));
             return;
         case VK_UP: {
             int first = next_entry(f, -1, +1);
             if (f.hotEntry == first && nb) set_hot(f, 0, -1);
-            else if (f.hotBtn < 0) set_hot(f, -1, next_entry(f, f.hotEntry, -1));
+            else if (f.hotBtn < 0) highlight(next_entry(f, f.hotEntry, -1));
             return;
         }
-        case VK_HOME: set_hot(f, -1, next_entry(f, -1, +1)); return;
-        case VK_END:  set_hot(f, -1, next_entry(f, -1, -1)); return;
+        case VK_HOME: highlight(next_entry(f, -1, +1)); return;
+        case VK_END:  highlight(next_entry(f, -1, -1)); return;
         case VK_TAB:
-            if (f.hotBtn >= 0 || !nb) set_hot(f, -1, next_entry(f, -1, +1));
+            if (f.hotBtn >= 0 || !nb) highlight(next_entry(f, -1, +1));
             else set_hot(f, 0, -1);
             return;
         case VK_LEFT:
@@ -402,7 +442,9 @@ void on_char(Fly& f, wchar_t ch) {
     if (hits.size() == 1) { choose_entry(f, hits[0]); return; }
     if (hits.empty()) return;
     auto it = std::upper_bound(hits.begin(), hits.end(), f.hotEntry);
-    set_hot(f, -1, it == hits.end() ? hits[0] : *it);
+    int i = it == hits.end() ? hits[0] : *it;
+    reveal(f, i);
+    set_hot(f, -1, i);
 }
 
 // screen readers: a menu of the icon row's buttons, then the entries. Their actions
@@ -432,7 +474,10 @@ const AccSource s_acc = [] {
         }
         int e = i - nb;
         const FlyEntry& en = f.entries[e];
-        c.rc = e < (int)f.entryRects.size() ? f.entryRects[e] : RECT{};
+        if (e < (int)f.entryRects.size()) {
+            RECT r = shown_rect(f, e);
+            if (!IntersectRect(&c.rc, &r, &f.entryArea)) c.state |= STATE_SYSTEM_OFFSCREEN;
+        }
         if (en.kind == FlyEntry::Separator) { c.role = ROLE_SYSTEM_SEPARATOR; return c; }
         c.name = en.text;
         c.shortcut = en.accel;
@@ -500,6 +545,11 @@ LRESULT CALLBACK fly_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_LBUTTONUP: case WM_RBUTTONUP: {
             POINT pt{ (short)LOWORD(lp), (short)HIWORD(lp) };
+            if (PtInRect(&f->scrollUp, pt) || PtInRect(&f->scrollDown, pt)) {
+                scroll_to(*f, f->scrollY + (PtInRect(&f->scrollUp, pt) ? -S(96) : S(96)));
+                set_hot(*f, -1, -1);
+                return 0;
+            }
             int b, e;
             hit(*f, pt, &b, &e);
             if (b >= 0 && !f->row[b].disabled) finish(*f, f->row[b].id);
@@ -549,6 +599,20 @@ void place(Fly& f, UINT swp) {
     MONITORINFO mi{ sizeof(mi) };
     GetMonitorInfoW(MonitorFromPoint(f.at, MONITOR_DEFAULTTONEAREST), &mi);
     RECT wa = mi.rcWork;
+    int top = f.entryRects.empty() ? S(4) : f.entryRects.front().top;
+    int bottom = h - S(4);
+    int maxHeight = wa.bottom - wa.top;
+    f.scrollUp = f.scrollDown = {};
+    f.entryArea = { 0, top, w, bottom };
+    if (h > maxHeight) {
+        h = maxHeight;
+        f.scrollUp = { 0, top, w, top + S(18) };
+        f.scrollDown = { 0, h - S(22), w, h - S(4) };
+        f.entryArea.top = f.scrollUp.bottom;
+        f.entryArea.bottom = f.scrollDown.top;
+    }
+    f.scrollLimit = bottom - top - (f.entryArea.bottom - f.entryArea.top);
+    f.scrollY = std::min(f.scrollY, f.scrollLimit);
     int x = f.at.x + w > wa.right ? f.at.x - w : f.at.x;
     int y = f.at.y + h > wa.bottom ? f.at.y - h : f.at.y;
     x = std::clamp(x, (int)wa.left, max((int)wa.left, (int)wa.right - w));
@@ -674,6 +738,16 @@ UINT flyout_track(HWND owner, POINT pt, const std::vector<FlyButton>& row, const
             case WM_SYSKEYDOWN: case WM_SYSCHAR: finish(f, 0); continue;   // Alt / F10
             case WM_CHAR: if (msg.wParam > L' ') on_char(f, (wchar_t)msg.wParam); continue;
             case WM_KEYUP: case WM_SYSKEYUP: case WM_DEADCHAR: continue;
+            case WM_MOUSEWHEEL: {
+                f.wheelDelta += GET_WHEEL_DELTA_WPARAM(msg.wParam);
+                int steps = f.wheelDelta / WHEEL_DELTA;
+                f.wheelDelta %= WHEEL_DELTA;
+                if (steps && f.scrollLimit) {
+                    scroll_to(f, f.scrollY - steps * S(96));
+                    set_hot(f, -1, -1);
+                }
+                continue;
+            }
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
