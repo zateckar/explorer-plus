@@ -551,6 +551,14 @@ bool image_file(const std::wstring& path) {
     return std::find(s_exts.begin(), s_exts.end(), e) != s_exts.end();
 }
 
+std::vector<std::wstring> image_extensions() {
+    std::call_once(s_extOnce, load_extensions);
+    std::vector<std::wstring> v = s_exts;
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
 bool image_decode_full(const std::wstring& path, ImageNote& out) {
     IWICImagingFactory* wic = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return false;

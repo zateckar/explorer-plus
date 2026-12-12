@@ -210,3 +210,41 @@ int shape_resize(Shape& s, int h, double x, double y, bool constrain) {
     s.y0 = std::min(ay, y); s.y1 = std::max(ay, y);
     return y < ay ? 1 : 5;
 }
+
+void shape_scale(Shape& s, double sx, double sy) {
+    if (!(sx > 0) || !(sy > 0)) return;
+    double k = std::sqrt(sx * sy);
+    s.x0 *= sx; s.x1 *= sx;
+    s.y0 *= sy; s.y1 *= sy;
+    s.width *= k;
+    s.size *= k;
+    if (s.kind == ShapeKind::Stroke) {
+        if (s.points) {
+            std::vector<ShapePoint> p(*s.points);
+            for (auto& q : p) { q.x *= sx; q.y *= sy; }
+            s.points = std::make_shared<const std::vector<ShapePoint>>(std::move(p));
+        }
+        s.offset.x *= sx;
+        s.offset.y *= sy;
+    } else if (s.kind == ShapeKind::Badge) {
+        shape_badge_fit(s);                 // (a disc again, round the centre moved)
+    }
+}
+
+int resize_px_from_percent(int size, double pct) {
+    return (int)std::max(1.0, std::min(2.0e9, std::round(size * pct / 100.0)));
+}
+
+int resize_percent_from_px(int size, int px) {
+    if (size <= 0) return 100;
+    return (int)std::min(2.0e9, std::round(px * 100.0 / size));
+}
+
+int resize_other_side(int changed, int from, int to) {
+    if (from <= 0 || to <= 0) return std::max(1, changed);
+    return (int)std::max(1.0, std::min(2.0e9, std::round((double)changed * to / from)));
+}
+
+bool resize_size_ok(long long w, long long h) {
+    return w >= 1 && h >= 1 && w <= kResizeMaxSide && h <= kResizeMaxSide && w * h <= kResizeMaxPixels;
+}

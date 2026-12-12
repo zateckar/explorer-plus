@@ -14,6 +14,8 @@
 // a picture shown here (WIC's file types: HEIC, WebP, camera raw files with their codecs
 // installed; and the ones above)
 bool image_file(const std::wstring& path);
+// those file types' extensions (".jpg", ... lower case): an Open dialog's filter
+std::vector<std::wstring> image_extensions();
 
 struct ImageNote {
     unsigned id = 0;

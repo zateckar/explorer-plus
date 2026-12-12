@@ -117,6 +117,13 @@
 #define IDM_SORT_COL_BASE 40160
 #define IDM_SORT_COL_LAST 40199
 
+// the picture editor's commands (its toolbar and keys; WM_COMMAND to its window)
+#define IDM_EDITOR_OPEN      40300  // Open... (Ctrl+O): a picture in an editor of its own
+#define IDM_EDITOR_RESIZE    40301  // Resize... (Ctrl+R)
+#define IDM_EDITOR_SAVE      40302
+#define IDM_EDITOR_UNDO      40303
+#define IDM_EDITOR_REDO      40304
+
 // ---- tabs ----
 #define IDM_TABNEXT   40110
 #define IDM_TABPREV   40111

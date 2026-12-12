@@ -160,15 +160,12 @@ void save(Dlg& d) {
         if (ListView_GetItem(d.list, &it) && it.lParam >= 0 && (size_t)it.lParam < d.choices.size())
             d.choices[(size_t)it.lParam].shown = ListView_GetCheckState(d.list, i) != 0;
     }
-    std::vector<std::wstring> before = settings_menu_hidden();
-    std::vector<std::wstring> after = menu_rules_update(before, d.choices);
-    if (after != before) {
-        if (!settings_set_menu_hidden(after)) {
-            MessageBoxW(d.wnd, L"The settings file couldn't be written: nothing was changed.", kHeading, MB_OK | MB_ICONWARNING);
-            return;
-        }
-        d.saved = true;
+    int r = settings_update_menu_hidden(d.choices);
+    if (r < 0) {
+        MessageBoxW(d.wnd, L"The settings file couldn't be written: nothing was changed.", kHeading, MB_OK | MB_ICONWARNING);
+        return;
     }
+    d.saved = r > 0;
     d.done = true;
 }
 

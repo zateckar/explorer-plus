@@ -307,8 +307,9 @@ class App:
         time.sleep(0.3)
         return idx
 
-    def item_text(self, i, sub=0):
-        """Text of row i, column sub (LVM_GETITEMTEXTW through the app's memory)."""
+    def item_text(self, i, sub=0, lv=None):
+        """Text of row i, column sub (LVM_GETITEMTEXTW through the app's memory) of the file
+        list, or of another list view `lv` of the app."""
         k = ctypes.windll.kernel32
         k.ReadProcessMemory.argtypes = [W.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
         hp, mem = self._remote(4096)
@@ -316,7 +317,7 @@ class App:
             # LVITEMW: iSubItem at +8, pszText at +24, cchTextMax at +32; the text buffer at +1024
             item = struct.pack('<IiiII4xQi', 0, i, sub, 0, 0, mem + 1024, 1024) + bytes(52)
             k.WriteProcessMemory(hp, mem, item, len(item), None)
-            n = send(self.list, 0x1073, i, mem)                        # LVM_GETITEMTEXTW
+            n = send(lv or self.list, 0x1073, i, mem)                  # LVM_GETITEMTEXTW
             buf = ctypes.create_unicode_buffer(1024)
             k.ReadProcessMemory(hp, mem + 1024, buf, 2048, None)
             return buf.value[:max(n, 0)]
@@ -422,6 +423,41 @@ class App:
         buf = ctypes.create_unicode_buffer(4096)
         u.GetWindowTextW(h, buf, 4096)
         return [s for s in buf.value.split('\n') if s]
+
+    def open_customize(self):
+        """The compact menu's "Customize this menu..." (its last entry): the checklist window,
+        or None."""
+        fly = self.open_context_flyout()
+        if not fly:
+            return None
+        u.PostMessageW(fly, WM_KEYDOWN, 0x23, 0)     # End
+        u.PostMessageW(fly, WM_KEYDOWN, 0x0D, 0)     # Enter
+        for _ in range(40):
+            time.sleep(0.25)
+            h = next((h for h in top_windows(self.proc.pid)
+                      if cls(h) == 'ExplorerPlusMenuCustomize' and u.IsWindowVisible(h)), None)
+            if h:
+                return h
+        return None
+
+    def checklist(self, lv):
+        """[(text, ticked)] of a check-box list view of the app."""
+        n = send(lv, LVM_GETITEMCOUNT, 0, 0)
+        return [(self.item_text(i, 0, lv), (send(lv, 0x102C, i, 0xF000) >> 12) == 2)   # LVM_GETITEMSTATE
+                for i in range(n)]
+
+    def set_ticked(self, lv, i, on):
+        """Ticks (or unticks) row i of a check-box list view, as a click on its box does."""
+        k = ctypes.windll.kernel32
+        hp, mem = self._remote(128)
+        try:
+            # LVITEMW: state at +12, stateMask at +16 (the state image: 1 unticked, 2 ticked)
+            item = struct.pack('<IiiII', 0, i, 0, (2 if on else 1) << 12, 0xF000) + bytes(68)
+            k.WriteProcessMemory(hp, mem, item, len(item), None)
+            send(lv, 0x102B, i, mem)                                   # LVM_SETITEMSTATE
+        finally:
+            k.VirtualFreeEx(hp, mem, 0, 0x8000)
+            k.CloseHandle(hp)
 
     def open_classic_context_menu(self):
         """The classic (full) menu, as Shift+F10 opens it; returns (menu_hwnd, hmenu) or

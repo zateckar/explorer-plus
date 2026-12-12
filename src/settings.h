@@ -38,9 +38,12 @@ void settings_set_details_pane(bool v);
 
 // [contextmenu] promoteN lines: "<item text or verb>[|<icon file>[,<index>]]"
 std::vector<std::wstring> settings_menu_promotions();
-// [contextmenu] hideN lines: the compact menu's hidden entries (menurules.h); set: all of them
+// [contextmenu] hideN lines: the compact menu's hidden entries (menurules.h)
 std::vector<std::wstring> settings_menu_hidden();
-bool settings_set_menu_hidden(const std::vector<std::wstring>& rules);
+// one menu's checklist applied to them (menu_rules_update), read and written under the settings
+// lock: 1 changed, 0 nothing to change, -1 not written
+struct MenuChoice;
+int settings_update_menu_hidden(const std::vector<MenuChoice>& choices);
 
 // [tree] pinN: the navigation pane's Quick access pins as last read ("<hasKids 0|1>|<path>"),
 // shown at once on the next start while a worker reads the current ones

@@ -364,10 +364,9 @@ static void fly_finish(std::vector<FlyEntry>& list) {
 // an icon-row button's name: its tooltip without the shortcut ("Cut (Ctrl+X)": "Cut")
 static std::wstring button_name(const FlyButton& b) { return b.tip.substr(0, b.tip.find(L" (")); }
 
-// the user's hidden entries (settings' [contextmenu] hide lines) taken out; the separators
-// left at the top or doubled go too
-static void fly_hide(std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
-    std::vector<std::wstring> rules = settings_menu_hidden();
+// the user's hidden entries (`rules`: settings' [contextmenu] hide lines, read once per menu)
+// taken out; the separators left at the top or doubled go too
+static void fly_hide(const std::vector<std::wstring>& rules, std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
     if (rules.empty()) return;
     row.erase(std::remove_if(row.begin(), row.end(),
                              [&](const FlyButton& b) { return !b.key.empty() && menu_rule_hides(rules, b.key, button_name(b)); }),
@@ -502,10 +501,10 @@ struct AppEntries {
     SyncMenu sync;
 };
 
-// The compact menu's row and entries, from the shell menu's `items`, the user's hidden ones
-// left out (`all`: kept - the checklist's). Icons loaded for it land in `icons` (caller frees).
+// The compact menu's row and entries, from the shell menu's `items`, those `hidden` hides left
+// out (null: all kept - the checklist's). Icons loaded for it land in `icons` (caller frees).
 static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& app, std::vector<HICON>& icons,
-                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list, bool all = false) {
+                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list, const std::vector<std::wstring>* hidden) {
     bool folder = app.folder, picture = app.picture, text = app.text;
     PlayerOffer media = app.media;
     const SyncMenu& sync = app.sync;
@@ -571,21 +570,22 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
     }
     fly_other_commands(list, items, used);
     fly_finish(list);
-    if (!all) fly_hide(row, list);
+    if (hidden) fly_hide(*hidden, row, list);
 }
 
-// The compact flyout first (`flyout` builds and tracks it); Shift held (Shift+right-click,
-// Shift+F10) shows the classic menu `m` (built with CMF_EXTENDED then: the full one).
+// The compact flyout (`flyout` builds and tracks it), or with `classic` (Shift held:
+// Shift+right-click, Shift+F10) the classic menu `m` - built with CMF_EXTENDED then, the full
+// one. (`classic`: the Shift read once, the one `m` was built by - read again here it could
+// have changed meanwhile, and the menu shown wouldn't be the one built.)
 template <class Flyout>
-static UINT track(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, Flyout&& flyout) {
+static UINT track(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, bool classic, Flyout&& flyout) {
     ActiveMenu active(cm);
-    UINT id = key_down(VK_SHIFT) ? kFlyMore : flyout();
-    if (id == kFlyMore) id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr);
-    return id;
+    if (!classic) return flyout();
+    return TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr);
 }
 
 static UINT track(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt) {
-    return track(hwnd, cm, m, pt, [] { return kFlyMore; });
+    return track(hwnd, cm, m, pt, true, [] { return 0u; });
 }
 
 static HRESULT item_menu(HWND hwnd, IShellFolder* parent, PCIDLIST_ABSOLUTE folderAbs,
@@ -1075,6 +1075,8 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
     if (!classic) {
         auto known = s_menuCache.find(kind);
         bool have = known != s_menuCache.end();
+        // (the hide rules: read once, while the menu thread builds - not again for the late fill)
+        std::vector<std::wstring> hidden = settings_menu_hidden();
         t0 = perf_now();
         bool built = wait_menu(*job, have ? kWaitRemembered : kWaitFirst);
         perf_event("menu.wait", perf_now() - t0, built ? 1 : have ? 2 : 0);
@@ -1082,12 +1084,12 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         if (!built && have) shown = numbered(known->second);
         std::vector<FlyButton> row;
         std::vector<FlyEntry> list;
-        item_flyout(built ? job->entries : shown, app, icons, row, list);
+        item_flyout(built ? job->entries : shown, app, icons, row, list, &hidden);
         FlyUpdate later;
         later.ready = job->ready;
         later.fill = [&](std::vector<FlyButton>& r, std::vector<FlyEntry>& l) {
             // (no menu after all: the remembered entries go, they would do nothing)
-            item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, icons, r, l);
+            item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, icons, r, l, &hidden);
             return true;
         };
         id = flyout_track(hwnd, pt, row, list, built ? nullptr : &later);
@@ -1103,7 +1105,7 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
                 std::vector<FlyButton> r;
                 std::vector<FlyEntry> l;
                 std::vector<HICON> more;
-                item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, more, r, l, true);
+                item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, more, r, l, nullptr);
                 fly_customize(hwnd, r, l);
                 for (HICON ic : more) DestroyIcon(ic);
             } else {
@@ -1322,7 +1324,7 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     fly_finish(list);
     std::vector<FlyButton> shownRow = row;
     std::vector<FlyEntry> shown = list;
-    fly_hide(shownRow, shown);
+    fly_hide(settings_menu_hidden(), shownRow, shown);
     UINT id = flyout_track(hwnd, pt, shownRow, shown);
     if (id == kFlyCustomize) {
         fly_customize(hwnd, row, list);
@@ -1351,8 +1353,9 @@ void show_bg_context_menu(HWND hwnd, POINT pt) {
     if (SUCCEEDED(bind_list(g_pane->current, IID_PPV_ARGS(psf.put()))) && psf)
         psf->CreateViewObject(hwnd, IID_PPV_ARGS(cm.put()));
     QuietMenu quiet(cm.get());
-    // (Shift: the classic menu, the full one)
-    UINT flags = CMF_NORMAL | (key_down(VK_SHIFT) ? CMF_EXTENDED : 0);
+    // (Shift: the classic menu, the full one - read once, for both)
+    bool classic = key_down(VK_SHIFT);
+    UINT flags = CMF_NORMAL | (classic ? CMF_EXTENDED : 0);
     if (cm && FAILED(cm->QueryContextMenu(m, fixed, kIdFirst, kIdLast, flags))) {
         quiet.done();
         cm.reset();
@@ -1369,7 +1372,7 @@ void show_bg_context_menu(HWND hwnd, POINT pt) {
     }
 
     HMENU newSub = nullptr;
-    UINT id = track(hwnd, cm.get(), m, pt, [&] {
+    UINT id = track(hwnd, cm.get(), m, pt, classic, [&] {
         if (cm) newSub = find_new_submenu(hwnd, cm.get(), m, (int)fixed);
         return bg_flyout(hwnd, cm.get(), m, pt, view, sort, group, (int)fixed, newSub);
     });

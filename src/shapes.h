@@ -50,3 +50,21 @@ void shape_span(Shape& s, double ax, double ay, double x, double y, bool constra
 // handle `h` dragged to (x, y): the opposite edges stay; dragged past them the shape turns
 // over, so the handle held may become another: the one held now is returned
 int shape_resize(Shape& s, int h, double x, double y, bool constrain);
+
+// --- the picture resized (the Resize dialog) ---
+// the picture scaled by sx, sy: the object with it - its place, points, line width and text
+// size (those by the mean of the two, sqrt(sx * sy)); a badge stays a disc round its new
+// centre. (A text's box is scaled too; the editor measures it again.)
+void shape_scale(Shape& s, double sx, double sy);
+// the largest picture made: each side, and all its pixels
+constexpr int kResizeMaxSide = 32767;
+constexpr long long kResizeMaxPixels = 120'000'000;
+// `pct` percent of `size` pixels (at least 1)
+int resize_px_from_percent(int size, double pct);
+// `px` pixels as a percent of `size` (rounded)
+int resize_percent_from_px(int size, int px);
+// one side typed as `changed`, the aspect ratio kept: the other side, for a picture `from` x
+// `to` (the side typed first): changed * to / from, rounded, at least 1
+int resize_other_side(int changed, int from, int to);
+// a size the editor can make
+bool resize_size_ok(long long w, long long h);

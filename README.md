@@ -73,7 +73,13 @@ File Explorer while starting in well under 100 ms.
   Press A and drag from tail to tip to draw an arrow. Hold Shift to snap to 45° angles.
   Press N and click to put numbered badges (1, 2, 3, …) in the selected color; drag to place
   one, + / - change the selected badge's number, and the text size sets their size.
-  The editor supports undo and redo and saves PNG, JPEG, BMP, GIF or TIFF.
+  Open it on any picture with "Edit picture" in the compact menu, or from the editor itself
+  with Open (Ctrl+O): every format Explorer Plus shows (WIC's, plus TGA, QOI, HDR, PSD, PCX),
+  each in an editor of its own. Resize (Ctrl+R) takes the width and height in pixels or
+  percent, keeps the aspect ratio unless you untick it, resamples with high-quality bicubic
+  filtering, and scales the arrows, strokes, badges, shapes and text with the picture; one
+  undo takes it all back. The editor supports undo and redo and saves PNG, JPEG, BMP, GIF or
+  TIFF.
 - **Sync folders** ("…" ▸ Sync folders...): keep folders the same on your PCs through an S3
   bucket, a Git repository (Azure DevOps too) or a shared folder, end-to-end encrypted. See
   below.

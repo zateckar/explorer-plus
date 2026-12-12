@@ -200,6 +200,17 @@ static void menu_rules() {
     std::vector<std::wstring> next = menu_rules_update({ L"copyaspath", L"Send to", L"Pin to Start" }, choices);
     CHECK((next == std::vector<std::wstring>{ L"Send to", L"Pin to Start", L"delete" }));
     CHECK(menu_rules_update(next, choices) == next);         // (no change: the same rules)
+    // two entries sharing a verb (two handlers' items): each hidden on its own, by its text
+    std::vector<MenuChoice> shared = { { L"play", L"Play with A", false }, { L"play", L"Play with B", true } };
+    CHECK((menu_rules_update({}, shared) == std::vector<std::wstring>{ L"Play with A" }));
+    // ... ticking one wins over a rule that hid both: the other keeps hidden by its text
+    CHECK((menu_rules_update({ L"play" }, shared) == std::vector<std::wstring>{ L"Play with A" }));
+    // ... both unticked: the one rule, by the verb
+    shared[1].shown = false;
+    CHECK((menu_rules_update({}, shared) == std::vector<std::wstring>{ L"play" }));
+    // an entry sharing the text of one that stays: by its key
+    std::vector<MenuChoice> named = { { L"opennewtab", L"Open in new tab", false }, { L"Open in new tab", L"Open in new tab", true } };
+    CHECK((menu_rules_update({}, named) == std::vector<std::wstring>{ L"opennewtab" }));
     // written in place of the old hide lines; promotions and comments kept
     IniDoc d = ini_parse(L"[contextmenu]\r\n; promoted\r\npromote1=7-Zip\r\nhide1=old\r\nhide2=older\r\n[prefs]\r\nx=1\r\n");
     CHECK((menu_rules_read(d) == std::vector<std::wstring>{ L"old", L"older" }));
@@ -215,6 +226,19 @@ static void menu_rules() {
     IniDoc e;
     menu_rules_write(e, { L"Edit" });
     CHECK((menu_rules_read(e) == std::vector<std::wstring>{ L"Edit" }) && ini_serialize(e).find(L"; entries") != std::wstring::npos);
+    // ... the comment goes with the last rule; written again: one comment, the rules after it
+    menu_rules_write(e, {});
+    CHECK(menu_rules_read(e).empty() && ini_serialize(e).find(L"; entries") == std::wstring::npos);
+    IniDoc o = ini_parse(L"[contextmenu]\r\n; entries the compact menu leaves out (Shift+right-click shows all): verb or text\r\npromote1=x\r\n");
+    menu_rules_write(o, { L"Edit" });
+    std::wstring ot = ini_serialize(o);
+    CHECK(ot.find(L"; entries") == ot.rfind(L"; entries") && ot.find(L"hide1=Edit") < ot.find(L"promote1"));
+    // only hide<number> keys are rules (others are left alone)
+    IniDoc k = ini_parse(L"[contextmenu]\r\nhidden=1\r\nhideAll=0\r\nhide7=Edit\r\n");
+    CHECK((menu_rules_read(k) == std::vector<std::wstring>{ L"Edit" }));
+    menu_rules_write(k, { L"Print" });
+    CHECK(k.get(L"contextmenu", L"hidden") && k.get(L"contextmenu", L"hideAll") && !k.get(L"contextmenu", L"hide7") &&
+          k.get(L"contextmenu", L"hide1") && *k.get(L"contextmenu", L"hide1") == L"Print");
 }
 
 static void text_files() {
@@ -696,6 +720,77 @@ static void shapes() {
     CHECK(b12.x0 == 34 && b12.x1 == 66);
     shape_move(b12, 10, 0);
     CHECK(shape_hit(b12, 60, 50, 0) && !shape_hit(b12, 30, 50, 0));
+}
+
+// the picture editor's Resize: the dialog's sizes, and the objects scaled with the picture
+static void picture_resize() {
+    // percent <-> pixels
+    CHECK(resize_px_from_percent(1920, 50) == 960);
+    CHECK(resize_px_from_percent(1081, 50) == 541);         // (540.5: rounded)
+    CHECK(resize_px_from_percent(3, 10) == 1);              // (never below one pixel)
+    CHECK(resize_px_from_percent(800, 250) == 2000);
+    CHECK(resize_percent_from_px(1920, 960) == 50);
+    CHECK(resize_percent_from_px(1920, 1600) == 83);
+    CHECK(resize_percent_from_px(0, 10) == 100);
+    // the aspect ratio kept: the other side from the one typed
+    CHECK(resize_other_side(960, 1920, 1080) == 540);       // width typed: the height
+    CHECK(resize_other_side(540, 1080, 1920) == 960);       // height typed: the width
+    CHECK(resize_other_side(1000, 1920, 1080) == 563);      // (562.5: rounded)
+    CHECK(resize_other_side(1, 4000, 10) == 1);             // (a thin strip stays one pixel)
+    CHECK(resize_other_side(100, 0, 50) == 100);
+    // the sizes made
+    CHECK(resize_size_ok(1, 1) && resize_size_ok(kResizeMaxSide, 100));
+    CHECK(!resize_size_ok(0, 10) && !resize_size_ok(10, -1) && !resize_size_ok(kResizeMaxSide + 1, 10));
+    CHECK(!resize_size_ok(20000, 20000));                   // (400 megapixels)
+    CHECK(resize_size_ok(12000, 10000));
+
+    // the objects: places, line widths and text sizes with the picture
+    Shape r;
+    r.kind = ShapeKind::Rect;
+    r.x0 = 10; r.y0 = 20; r.x1 = 50; r.y1 = 40;
+    r.width = 4;
+    shape_scale(r, 0.5, 0.5);
+    CHECK(r.x0 == 5 && r.y0 == 10 && r.x1 == 25 && r.y1 == 20 && r.width == 2);
+    Shape a;
+    a.kind = ShapeKind::Arrow;
+    a.x0 = 100; a.y0 = 10; a.x1 = 0; a.y1 = 90;             // (tail and tip: not an ordered box)
+    a.width = 6;
+    shape_scale(a, 2, 2);
+    CHECK(a.x0 == 200 && a.y0 == 20 && a.x1 == 0 && a.y1 == 180 && a.width == 12);
+    // not in proportion: places each way, widths by the mean of the two
+    Shape e;
+    e.kind = ShapeKind::Ellipse;
+    e.x0 = 10; e.y0 = 10; e.x1 = 20; e.y1 = 20;
+    e.width = 4;
+    shape_scale(e, 2, 0.5);
+    CHECK(e.x0 == 20 && e.x1 == 40 && e.y0 == 5 && e.y1 == 10 && e.width == 4);
+    // a stroke: its points and the offset it was moved by, its box with them
+    Shape st = shape_stroke({ { 0, 0 }, { 10, 20 } });
+    shape_move(st, 4, 6);
+    auto before = st.points;
+    shape_scale(st, 3, 3);
+    CHECK(st.points != before && (*before)[1].x == 10);     // (the undo step keeps the old points)
+    CHECK((*st.points)[1].x == 30 && (*st.points)[1].y == 60 && st.offset.x == 12 && st.offset.y == 18);
+    CHECK(st.x0 == 12 && st.y0 == 18 && st.x1 == 42 && st.y1 == 78);
+    CHECK(shape_hit(st, 42, 78, 0.5) && !shape_hit(st, 14, 78, 0.5));
+    // a badge: a disc round its new centre, its number at the size scaled
+    Shape b = shape_badge(100, 100, 1, 20);
+    shape_scale(b, 0.5, 0.5);
+    CHECK(b.size == 10 && b.x0 + b.x1 == 100 && b.y0 + b.y1 == 100 && b.x1 - b.x0 == 16);
+    Shape b2 = shape_badge(100, 100, 1, 20);
+    shape_scale(b2, 2, 0.5);                                // (still round)
+    CHECK(b2.size == 20 && b2.x0 + b2.x1 == 400 && b2.y0 + b2.y1 == 100 && b2.x1 - b2.x0 == b2.y1 - b2.y0);
+    // text: its place and size (its box is measured again by the editor)
+    Shape t;
+    t.kind = ShapeKind::Text;
+    t.x0 = 30; t.y0 = 40; t.x1 = 90; t.y1 = 64;
+    t.size = 24;
+    shape_scale(t, 1.5, 1.5);
+    CHECK(t.x0 == 45 && t.y0 == 60 && t.size == 36);
+    // nonsense factors: nothing changes
+    Shape same = r;
+    shape_scale(same, 0, 1);
+    CHECK(same.x0 == r.x0 && same.width == r.width);
 }
 
 static std::vector<std::wstring> names(int n, int from = 0) {
@@ -1665,6 +1760,7 @@ int wmain(int argc, wchar_t** argv) {
     player_sessions();
     playlists();
     shapes();
+    picture_resize();
     media_text();
     cover_pick();
     spectrum_math();

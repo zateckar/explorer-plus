@@ -344,10 +344,20 @@ std::vector<std::wstring> settings_menu_hidden() {
     return menu_rules_read(read_doc(p));
 }
 
-bool settings_set_menu_hidden(const std::vector<std::wstring>& rules) {
-    if (ini_path().empty()) return false;
+int settings_update_menu_hidden(const std::vector<MenuChoice>& choices) {
+    if (ini_path().empty()) return -1;
     settings_menu_promotions();        // (the section's defaults first: written only to a file without it)
-    return update_file([&](IniDoc& d) { menu_rules_write(d, rules); });
+    // (the rules as read under the lock: not a copy read before, which a locked file or another
+    // instance's save would make stale - and then the rules of every other menu would go)
+    bool changed = false;
+    if (!update_file([&](IniDoc& d) {
+            std::vector<std::wstring> before = menu_rules_read(d), after = menu_rules_update(before, choices);
+            if (after == before) return;
+            menu_rules_write(d, after);
+            changed = true;
+        }))
+        return -1;
+    return changed ? 1 : 0;
 }
 
 std::vector<std::wstring> settings_tree_pins() {

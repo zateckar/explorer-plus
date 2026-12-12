@@ -10,6 +10,8 @@
 #include <knownfolders.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <windowsx.h>
 #include <algorithm>
 #include <cmath>
@@ -41,7 +43,8 @@ enum Btn : int {
     B_MORE = B_COLOR + kColorCount,
     B_FILL, B_WIDTH, B_SIZE,
     B_UNDO, B_REDO, B_DELETE,
-    B_COPY, B_SAVE, B_SAVEAS,
+    B_RESIZE,
+    B_OPEN, B_COPY, B_SAVE, B_SAVEAS,
     B_COUNT
 };
 
@@ -65,9 +68,14 @@ struct Editor {
     RECT canvas{};
     HBITMAP view = nullptr;         // the picture drawn at k
     int viewW = 0, viewH = 0;
-    // the objects; the states before each change
+    // the objects; the states before each change (the picture too: Resize changes it)
     std::vector<Shape> shapes;
-    std::vector<std::vector<Shape>> undo, redo;
+    struct State {
+        std::vector<Shape> shapes;
+        std::shared_ptr<const std::vector<uint32_t>> px;
+        int w = 0, h = 0;
+    };
+    std::vector<State> undo, redo;
     // a run of key presses changing the selection, one undo step for them all: arrow keys
     // moving it, or + / - renumbering a badge (another kind of change: a step of its own)
     enum class Run { None, Nudge, Step } run = Run::None;
@@ -95,6 +103,13 @@ struct Editor {
     RECT btn[B_COUNT]{};
     int hot = -1, pressed = -1;
     COLORREF custom[16]{};
+    int modal = 0;                  // a dialog of its own is up (Resize, Open, Save as): not closed under it
+};
+
+struct ModalScope {
+    Editor& e;
+    explicit ModalScope(Editor& ed) : e(ed) { ++e.modal; }
+    ~ModalScope() { --e.modal; }
 };
 
 std::vector<Editor*> s_editors;
@@ -330,6 +345,7 @@ void set_dirty(Editor& e, bool on) {
 
 // the Save dialog: the file chosen, empty when cancelled
 std::wstring ask_file(Editor& e) {
+    ModalScope modal(e);
     IFileSaveDialog* d = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return {};
     const COMDLG_FILTERSPEC types[] = {
@@ -467,8 +483,11 @@ void invalidate_bar(Editor& e) {
     InvalidateRect(e.wnd, &r, FALSE);
 }
 
+void layout(Editor& e);
+void picture_changed(Editor& e);
+
 void push_undo(Editor& e, std::vector<Shape> state) {
-    e.undo.push_back(std::move(state));
+    e.undo.push_back({ std::move(state), e.px, e.w, e.h });
     if (e.undo.size() > 300) e.undo.erase(e.undo.begin());
     e.redo.clear();
     e.run = Editor::Run::None;
@@ -499,11 +518,18 @@ void undo_redo(Editor& e, bool undo) {
     auto& from = undo ? e.undo : e.redo;
     auto& to = undo ? e.redo : e.undo;
     if (from.empty()) return;
-    to.push_back(std::move(e.shapes));
-    e.shapes = std::move(from.back());
+    Editor::State st = std::move(from.back());
     from.pop_back();
+    to.push_back({ std::move(e.shapes), e.px, e.w, e.h });
+    e.shapes = std::move(st.shapes);
     e.sel = -1;
     e.run = Editor::Run::None;
+    if (st.px != e.px) {                    // (a resize undone or done again)
+        e.px = std::move(st.px);
+        e.w = st.w;
+        e.h = st.h;
+        picture_changed(e);
+    }
     set_dirty(e, true);
     invalidate_canvas(e);
     invalidate_bar(e);
@@ -757,9 +783,12 @@ int layout_bar(const Editor& e, int width, bool compact, RECT* buttons) {
     put(B_UNDO, tool);
     put(B_REDO, tool);
     put(B_DELETE, tool);
-    int right = 3 * tool + 2 * sp + px(e, 8);
+    gap();
+    put(B_RESIZE, tool);
+    int right = 4 * tool + 3 * sp + px(e, 8);
     int need = x + px(e, 12) + right;
     x = std::max(x + px(e, 12), width - right);
+    put(B_OPEN, tool);
     put(B_COPY, tool);
     put(B_SAVE, tool);
     put(B_SAVEAS, tool);
@@ -815,6 +844,22 @@ void make_view(Editor& e, int dw, int dh) {
     g.DrawImage(&src, gp::Rect(0, 0, dw, dh), 0, 0, e.w, e.h, gp::UnitPixel, &clampEdges);
     e.viewW = dw;
     e.viewH = dh;
+}
+
+// the picture replaced (resized, or that undone): drawn again, fitted again; the line widths
+// and text sizes offered follow its size
+void picture_changed(Editor& e) {
+    if (e.view) DeleteObject(e.view);
+    e.view = nullptr;
+    e.viewW = e.viewH = 0;
+    double unit = std::max(1.0, std::round(std::max(e.w, e.h) / 1920.0));
+    if (unit != e.unit) {
+        e.width *= unit / e.unit;
+        e.textSize *= unit / e.unit;
+        e.unit = unit;
+    }
+    layout(e);
+    InvalidateRect(e.wnd, nullptr, FALSE);
 }
 
 bool enabled(const Editor& e, int b) {
@@ -951,6 +996,8 @@ void paint_bar(Editor& e, HDC dc, const RECT& rc) {
             case B_UNDO: glyph(e, dc, L'\xE7A7', r, fg); break;
             case B_REDO: glyph(e, dc, L'\xE7A6', r, fg); break;
             case B_DELETE: glyph(e, dc, L'\xE74D', r, fg); break;
+            case B_RESIZE: glyph(e, dc, L'\xE740', r, fg); break;
+            case B_OPEN: glyph(e, dc, L'\xE838', r, fg); break;
             case B_COPY: glyph(e, dc, L'\xE8C8', r, fg); break;
             case B_SAVE: glyph(e, dc, L'\xE74E', r, fg); break;
             case B_SAVEAS: glyph(e, dc, L'\xE792', r, fg); break;
@@ -1247,6 +1294,492 @@ void set_cursor(Editor& e) {
     SetCursor(LoadCursorW(nullptr, cur));
 }
 
+// ------------------------------------------------------------------
+// Resize: a small dialog (pixels or percent, the aspect ratio kept), then the picture
+// resampled and the objects scaled with it - one undo step
+// ------------------------------------------------------------------
+const wchar_t kResizeClass[] = L"ExplorerPlusResize";
+enum { ID_RS_PIXELS = 101, ID_RS_PERCENT, ID_RS_WIDTH, ID_RS_HEIGHT, ID_RS_KEEP };
+
+struct ResizeDlg {
+    HWND wnd = nullptr, pixels = nullptr, percent = nullptr, width = nullptr, height = nullptr, keep = nullptr;
+    HWND wLabel = nullptr, hLabel = nullptr, wUnit = nullptr, hUnit = nullptr, ok = nullptr, cancel = nullptr;
+    HWND lastFocus = nullptr;
+    int dpi = 96;
+    HFONT font = nullptr, bold = nullptr;
+    int w0 = 0, h0 = 0;                 // the picture's size now
+    bool inPercent = false, syncing = false, done = false, accepted = false;
+    int outW = 0, outH = 0;
+    std::wstring now, result;           // "Now ..." and the size it will be (or what's wrong)
+    bool bad = false;
+    RECT headRc{}, nowRc{}, resultRc{};
+};
+ResizeDlg* s_resize = nullptr;
+
+int rpx(const ResizeDlg& d, int v) { return MulDiv(v, d.dpi, 96); }
+
+HBRUSH theme_brush(HBRUSH& b, COLORREF& have, COLORREF want) {
+    if (!b || have != want) {
+        if (b) DeleteObject(b);
+        b = CreateSolidBrush(want);
+        have = want;
+    }
+    return b;
+}
+HBRUSH s_rsBg = nullptr, s_rsBox = nullptr;
+COLORREF s_rsBgColor = CLR_INVALID, s_rsBoxColor = CLR_INVALID;
+
+// a number typed (digits only); -1: none
+int field_value(HWND h) {
+    wchar_t s[16]{};
+    GetWindowTextW(h, s, ARRAYSIZE(s));
+    if (!s[0] || wcslen(s) > 9) return -1;
+    for (const wchar_t* p = s; *p; ++p)
+        if (*p < L'0' || *p > L'9') return -1;
+    return _wtoi(s);
+}
+
+void set_field(ResizeDlg& d, HWND h, int v) {
+    d.syncing = true;                   // (its EN_CHANGE isn't a change typed)
+    SetWindowTextW(h, std::to_wstring(v).c_str());
+    d.syncing = false;
+}
+
+bool keep_aspect(const ResizeDlg& d) { return SendMessageW(d.keep, BM_GETCHECK, 0, 0) == BST_CHECKED; }
+
+// the size asked for, in pixels; false: a field is empty
+bool asked_size(const ResizeDlg& d, int& w, int& h) {
+    int a = field_value(d.width), b = field_value(d.height);
+    if (a <= 0 || b <= 0) return false;
+    if (!d.inPercent) { w = a; h = b; return true; }
+    w = resize_px_from_percent(d.w0, a);
+    h = keep_aspect(d) ? resize_other_side(w, d.w0, d.h0) : resize_px_from_percent(d.h0, b);
+    return true;
+}
+
+void update_result(ResizeDlg& d) {
+    int w = 0, h = 0;
+    d.bad = true;
+    if (!asked_size(d, w, h)) d.result = L"Type the width and the height.";
+    else if (!resize_size_ok(w, h))
+        d.result = L"Too big: at most " + std::to_wstring(kResizeMaxSide) + L" pixels a side and " +
+                   std::to_wstring(kResizeMaxPixels / 1'000'000) + L" megapixels.";
+    else {
+        d.bad = false;
+        d.result = L"New size: " + std::to_wstring(w) + L" \x00D7 " + std::to_wstring(h) + L" pixels";
+    }
+    EnableWindow(d.ok, !d.bad);
+    InvalidateRect(d.wnd, &d.resultRc, TRUE);
+}
+
+// one side typed: the other follows when the aspect ratio is kept
+void field_changed(ResizeDlg& d, bool widthTyped) {
+    if (d.syncing) return;
+    if (keep_aspect(d)) {
+        int v = field_value(widthTyped ? d.width : d.height);
+        if (v > 0)
+            set_field(d, widthTyped ? d.height : d.width,
+                      d.inPercent ? v : widthTyped ? resize_other_side(v, d.w0, d.h0) : resize_other_side(v, d.h0, d.w0));
+    }
+    update_result(d);
+}
+
+// pixels <-> percent: the fields in the other unit, the same size
+void set_unit(ResizeDlg& d, bool percent) {
+    if (percent == d.inPercent) return;
+    int w = 0, h = 0;
+    if (!asked_size(d, w, h)) { w = d.w0; h = d.h0; }
+    d.inPercent = percent;
+    SendMessageW(d.pixels, BM_SETCHECK, percent ? BST_UNCHECKED : BST_CHECKED, 0);
+    SendMessageW(d.percent, BM_SETCHECK, percent ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (percent) {
+        int pw = resize_percent_from_px(d.w0, w);
+        set_field(d, d.width, std::max(1, pw));
+        set_field(d, d.height, keep_aspect(d) ? std::max(1, pw) : std::max(1, resize_percent_from_px(d.h0, h)));
+    } else {
+        set_field(d, d.width, w);
+        set_field(d, d.height, h);
+    }
+    SetWindowTextW(d.wUnit, percent ? L"%" : L"pixels");
+    SetWindowTextW(d.hUnit, percent ? L"%" : L"pixels");
+    update_result(d);
+}
+
+void rs_layout(ResizeDlg& d) {
+    RECT rc{};
+    GetClientRect(d.wnd, &rc);
+    int m = rpx(d, 24), x = m, y = m;
+    d.headRc = { m, y, rc.right - m, y + rpx(d, 28) };
+    y += rpx(d, 32);
+    d.nowRc = { m, y, rc.right - m, y + rpx(d, 20) };
+    y += rpx(d, 32);
+    MoveWindow(d.pixels, x, y, rpx(d, 96), rpx(d, 24), TRUE);
+    MoveWindow(d.percent, x + rpx(d, 104), y, rpx(d, 110), rpx(d, 24), TRUE);
+    y += rpx(d, 36);
+    int lw = rpx(d, 64), ew = rpx(d, 96), eh = rpx(d, 24);
+    MoveWindow(d.wLabel, x, y, lw, eh, TRUE);
+    MoveWindow(d.width, x + lw, y, ew, eh, TRUE);
+    MoveWindow(d.wUnit, x + lw + ew + rpx(d, 8), y, rpx(d, 60), eh, TRUE);
+    y += eh + rpx(d, 8);
+    MoveWindow(d.hLabel, x, y, lw, eh, TRUE);
+    MoveWindow(d.height, x + lw, y, ew, eh, TRUE);
+    MoveWindow(d.hUnit, x + lw + ew + rpx(d, 8), y, rpx(d, 60), eh, TRUE);
+    y += eh + rpx(d, 12);
+    MoveWindow(d.keep, x, y, rc.right - 2 * m, rpx(d, 24), TRUE);
+    y += rpx(d, 32);
+    d.resultRc = { m, y, rc.right - m, y + rpx(d, 40) };
+    int bh = rpx(d, 32), bw = rpx(d, 100), by = rc.bottom - m - bh;
+    MoveWindow(d.cancel, rc.right - m - bw, by, bw, bh, TRUE);
+    MoveWindow(d.ok, rc.right - m - 2 * bw - rpx(d, 8), by, bw, bh, TRUE);
+    InvalidateRect(d.wnd, nullptr, TRUE);
+}
+
+void rs_fonts(ResizeDlg& d) {
+    if (d.font) DeleteObject(d.font);
+    if (d.bold) DeleteObject(d.bold);
+    d.font = theme_create_font(d.dpi, FW_REGULAR);
+    d.bold = theme_create_font(d.dpi, FW_SEMIBOLD, 140);
+    for (HWND h : { d.pixels, d.percent, d.width, d.height, d.keep, d.wLabel, d.hLabel, d.wUnit, d.hUnit, d.ok, d.cancel })
+        if (h) SendMessageW(h, WM_SETFONT, (WPARAM)d.font, TRUE);
+}
+
+void rs_theme(ResizeDlg& d) {
+    BOOL dark = g_dark;
+    DwmSetWindowAttribute(d.wnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+    for (HWND h : { d.pixels, d.percent, d.keep, d.ok, d.cancel }) theme_style_control(h);
+    for (HWND h : { d.width, d.height }) SetWindowTheme(h, g_dark ? L"DarkMode_CFD" : nullptr, nullptr);
+    RedrawWindow(d.wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+}
+
+// a check box or radio button, drawn here (NM_CUSTOMDRAW): the theme's box, but the dark
+// theme would draw its label black
+LRESULT draw_choice_button(ResizeDlg& d, NMCUSTOMDRAW* cd) {
+    if (cd->dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    HWND h = cd->hdr.hwndFrom;
+    HDC dc = cd->hdc;
+    RECT rc = cd->rc;
+    FillRect(dc, &rc, theme_brush(s_rsBg, s_rsBgColor, pal().content));
+    bool radio = h != d.keep;
+    bool on = SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool off = !IsWindowEnabled(h);
+    // (CBS_* and RBS_* number their states alike)
+    int state = (on ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL) +
+                (off ? 3 : (cd->uItemState & CDIS_SELECTED) ? 2 : (cd->uItemState & CDIS_HOT) ? 1 : 0);
+    int part = radio ? BP_RADIOBUTTON : BP_CHECKBOX;
+    SIZE sz{ rpx(d, 13), rpx(d, 13) };
+    HTHEME th = OpenThemeData(h, L"Button");
+    if (th) GetThemePartSize(th, dc, part, state, nullptr, TS_DRAW, &sz);
+    RECT b{ rc.left, (rc.top + rc.bottom - sz.cy) / 2, 0, 0 };
+    b.right = b.left + sz.cx;
+    b.bottom = b.top + sz.cy;
+    if (th) DrawThemeBackground(th, dc, part, state, &b, nullptr);
+    else DrawFrameControl(dc, &b, DFC_BUTTON, (radio ? DFCS_BUTTONRADIO : DFCS_BUTTONCHECK) | (on ? DFCS_CHECKED : 0) |
+                                                  (off ? DFCS_INACTIVE : 0));
+    if (th) CloseThemeData(th);
+    wchar_t s[128] = {};
+    GetWindowTextW(h, s, ARRAYSIZE(s));
+    HGDIOBJ of = SelectObject(dc, d.font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, off ? pal().textDisabled : pal().text);
+    RECT t{ b.right + rpx(d, 6), rc.top, rc.right, rc.bottom };
+    LRESULT ui = SendMessageW(h, WM_QUERYUISTATE, 0, 0);
+    UINT prefix = (ui & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0;       // (the "&" a mnemonic, underlined once Alt is used)
+    DrawTextW(dc, s, -1, &t, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix);
+    if ((cd->uItemState & CDIS_FOCUS) && !(ui & UISF_HIDEFOCUS)) {
+        RECT f = t;
+        DrawTextW(dc, s, -1, &f, DT_SINGLELINE | DT_CALCRECT | prefix);
+        OffsetRect(&f, 0, ((t.bottom - t.top) - (f.bottom - f.top)) / 2);
+        InflateRect(&f, rpx(d, 2), 1);
+        DrawFocusRect(dc, &f);
+    }
+    SelectObject(dc, of);
+    return CDRF_SKIPDEFAULT;
+}
+
+void rs_create(ResizeDlg& d, HWND hwnd) {
+    d.wnd = hwnd;
+    d.dpi = (int)GetDpiForWindow(hwnd);
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD ex = 0) {
+        return CreateWindowExW(ex, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, hwnd, (HMENU)(INT_PTR)id,
+                               g_hinst, nullptr);
+    };
+    d.pixels = mk(L"BUTTON", L"Pixels", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, ID_RS_PIXELS);
+    d.percent = mk(L"BUTTON", L"Percent", BS_AUTORADIOBUTTON, ID_RS_PERCENT);
+    d.wLabel = mk(L"STATIC", L"&Width:", SS_CENTERIMAGE | WS_GROUP, -1);
+    d.width = mk(L"EDIT", L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP | WS_GROUP, ID_RS_WIDTH, WS_EX_CLIENTEDGE);
+    d.wUnit = mk(L"STATIC", L"pixels", SS_CENTERIMAGE, -1);
+    d.hLabel = mk(L"STATIC", L"&Height:", SS_CENTERIMAGE, -1);
+    d.height = mk(L"EDIT", L"", ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, ID_RS_HEIGHT, WS_EX_CLIENTEDGE);
+    d.hUnit = mk(L"STATIC", L"pixels", SS_CENTERIMAGE, -1);
+    d.keep = mk(L"BUTTON", L"&Keep the aspect ratio", BS_AUTOCHECKBOX | WS_TABSTOP | WS_GROUP, ID_RS_KEEP);
+    d.ok = mk(L"BUTTON", L"OK", BS_DEFPUSHBUTTON | WS_TABSTOP | WS_GROUP, IDOK);
+    d.cancel = mk(L"BUTTON", L"Cancel", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL);
+    for (HWND h : { d.width, d.height }) SendMessageW(h, EM_LIMITTEXT, 6, 0);
+    SendMessageW(d.pixels, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(d.keep, BM_SETCHECK, BST_CHECKED, 0);
+    set_field(d, d.width, d.w0);
+    set_field(d, d.height, d.h0);
+    d.now = L"Now " + std::to_wstring(d.w0) + L" \x00D7 " + std::to_wstring(d.h0) + L" pixels";
+    rs_fonts(d);
+    rs_theme(d);
+    rs_layout(d);
+    update_result(d);
+}
+
+LRESULT CALLBACK resize_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    ResizeDlg* pd = s_resize;
+    if (msg == WM_CREATE && pd) { rs_create(*pd, hwnd); return 0; }
+    if (!pd || pd->wnd != hwnd) return DefWindowProcW(hwnd, msg, wp, lp);
+    ResizeDlg& d = *pd;
+    switch (msg) {
+        case WM_ERASEBKGND: {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            FillRect((HDC)wp, &rc, theme_brush(s_rsBg, s_rsBgColor, pal().content));
+            return 1;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            const Palette& c = pal();
+            SetBkMode(dc, TRANSPARENT);
+            HGDIOBJ of = SelectObject(dc, d.bold);
+            SetTextColor(dc, c.text);
+            DrawTextW(dc, L"Resize the picture", -1, &d.headRc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(dc, d.font);
+            SetTextColor(dc, c.textSecondary);
+            DrawTextW(dc, d.now.c_str(), -1, &d.nowRc, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SetTextColor(dc, d.bad ? (g_dark ? RGB(255, 153, 164) : RGB(196, 43, 28)) : c.text);
+            RECT r = d.resultRc;
+            DrawTextW(dc, d.result.c_str(), -1, &r, DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, of);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC:
+            SetTextColor((HDC)wp, pal().text);
+            SetBkColor((HDC)wp, pal().content);
+            return (LRESULT)theme_brush(s_rsBg, s_rsBgColor, pal().content);
+        case WM_CTLCOLOREDIT:
+            SetTextColor((HDC)wp, pal().text);
+            SetBkColor((HDC)wp, pal().boxFill);
+            return (LRESULT)theme_brush(s_rsBox, s_rsBoxColor, pal().boxFill);
+        case WM_CTLCOLORBTN:
+            SetBkColor((HDC)wp, pal().content);
+            return (LRESULT)theme_brush(s_rsBg, s_rsBgColor, pal().content);
+        case WM_NOTIFY: {
+            auto* hdr = (NMHDR*)lp;
+            if (hdr->code == NM_CUSTOMDRAW && (hdr->hwndFrom == d.pixels || hdr->hwndFrom == d.percent || hdr->hwndFrom == d.keep))
+                return draw_choice_button(d, (NMCUSTOMDRAW*)lp);
+            break;
+        }
+        case DM_GETDEFID: return MAKELRESULT(IDOK, DC_HASDEFID);
+        case WM_COMMAND: {
+            int id = LOWORD(wp), code = HIWORD(wp);
+            switch (id) {
+                case ID_RS_WIDTH: case ID_RS_HEIGHT:
+                    if (code == EN_CHANGE) field_changed(d, id == ID_RS_WIDTH);
+                    break;
+                case ID_RS_PIXELS: case ID_RS_PERCENT:
+                    if (code == BN_CLICKED) set_unit(d, id == ID_RS_PERCENT);
+                    break;
+                case ID_RS_KEEP:
+                    if (code == BN_CLICKED) field_changed(d, true);     // (on: the height follows the width)
+                    break;
+                case IDOK: {
+                    int w = 0, h = 0;
+                    if (asked_size(d, w, h) && resize_size_ok(w, h)) {
+                        d.outW = w;
+                        d.outH = h;
+                        d.accepted = true;
+                        d.done = true;
+                    }
+                    break;
+                }
+                case IDCANCEL: d.done = true; break;
+            }
+            return 0;
+        }
+        case WM_ACTIVATE:
+            // (first the width, all of it selected; later where the focus was)
+            if (LOWORD(wp) == WA_INACTIVE) {
+                HWND f = GetFocus();
+                if (f && IsChild(hwnd, f)) d.lastFocus = f;
+            } else if (d.lastFocus && IsWindow(d.lastFocus)) {
+                SetFocus(d.lastFocus);
+            } else {
+                SetFocus(d.width);
+                SendMessageW(d.width, EM_SETSEL, 0, -1);
+            }
+            return 0;
+        case WM_SETTINGCHANGE:
+            if (!((lp && lstrcmpW((LPCWSTR)lp, L"ImmersiveColorSet") == 0) || wp == SPI_SETHIGHCONTRAST)) break;
+            [[fallthrough]];
+        case WM_SYSCOLORCHANGE:
+            theme_reload();
+            rs_theme(d);
+            break;
+        case WM_DPICHANGED: {
+            d.dpi = HIWORD(wp);
+            rs_fonts(d);
+            const RECT* r = (const RECT*)lp;
+            SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            rs_layout(d);
+            return 0;
+        }
+        case WM_CLOSE: d.done = true; return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// the size chosen (false: cancelled), for a picture w x h; modal over the editor
+bool resize_dialog(HWND owner, int w, int h, int& outW, int& outH) {
+    if (s_resize) return false;
+    static bool registered = false;
+    if (!registered) {
+        registered = true;
+        WNDCLASSEXW wc{ sizeof(wc) };
+        wc.hInstance = g_hinst;
+        wc.lpfnWndProc = resize_proc;
+        wc.lpszClassName = kResizeClass;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+    }
+    ResizeDlg d;
+    d.w0 = w;
+    d.h0 = h;
+    s_resize = &d;
+    // centred on the editor, at its DPI
+    RECT orc{};
+    GetWindowRect(owner, &orc);
+    int dpi = (int)GetDpiForWindow(owner);
+    DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, ex = WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT;
+    RECT want{ 0, 0, MulDiv(380, dpi, 96), MulDiv(340, dpi, 96) };
+    AdjustWindowRectExForDpi(&want, style, FALSE, ex, (UINT)dpi);
+    int ww = want.right - want.left, wh = want.bottom - want.top;
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mi);
+    int x = std::clamp((int)(orc.left + orc.right - ww) / 2, (int)mi.rcWork.left, std::max((int)mi.rcWork.left, (int)mi.rcWork.right - ww));
+    int y = std::clamp((int)(orc.top + orc.bottom - wh) / 2, (int)mi.rcWork.top, std::max((int)mi.rcWork.top, (int)mi.rcWork.bottom - wh));
+    HWND wnd = CreateWindowExW(ex, kResizeClass, L"Resize", style, x, y, ww, wh, owner, nullptr, g_hinst, nullptr);
+    if (!wnd) { s_resize = nullptr; return false; }
+    EnableWindow(owner, FALSE);
+    ShowWindow(wnd, SW_SHOW);
+    SetForegroundWindow(wnd);
+    // modal: its own loop until closed (a WM_QUIT is passed on)
+    MSG m{};
+    bool quit = false;
+    while (!d.done) {
+        if (GetMessageW(&m, nullptr, 0, 0) <= 0) { quit = true; break; }
+        if (IsDialogMessageW(wnd, &m)) continue;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    DestroyWindow(wnd);
+    if (d.font) DeleteObject(d.font);
+    if (d.bold) DeleteObject(d.bold);
+    s_resize = nullptr;
+    if (quit) PostQuitMessage((int)m.wParam);
+    outW = d.outW;
+    outH = d.outH;
+    return d.accepted && !quit;
+}
+
+// the picture resampled to nw x nh (high-quality bicubic); null: no memory for it
+std::shared_ptr<const std::vector<uint32_t>> resampled(const Editor& e, int nw, int nh) {
+    std::shared_ptr<std::vector<uint32_t>> out;
+    try {
+        out = std::make_shared<std::vector<uint32_t>>((size_t)nw * nh);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    gp::Bitmap src(e.w, e.h, e.w * 4, PixelFormat32bppPARGB, (BYTE*)const_cast<uint32_t*>(e.px->data()));
+    gp::Bitmap dst(nw, nh, nw * 4, PixelFormat32bppPARGB, (BYTE*)out->data());
+    if (src.GetLastStatus() != gp::Ok || dst.GetLastStatus() != gp::Ok) return nullptr;
+    gp::Graphics g(&dst);
+    if (g.GetLastStatus() != gp::Ok) return nullptr;
+    g.SetCompositingMode(gp::CompositingModeSourceCopy);
+    g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic);
+    g.SetPixelOffsetMode(gp::PixelOffsetModeHighQuality);
+    gp::ImageAttributes clampEdges;                 // (the edges not faded into nothing)
+    clampEdges.SetWrapMode(gp::WrapModeTileFlipXY);
+    if (g.DrawImage(&src, gp::Rect(0, 0, nw, nh), 0, 0, e.w, e.h, gp::UnitPixel, &clampEdges) != gp::Ok) return nullptr;
+    return out;
+}
+
+void resize(Editor& e) {
+    if (e.edit) end_text(e, true);
+    if (e.drag != Editor::Drag::None || e.modal) return;
+    int nw = 0, nh = 0;
+    {
+        ModalScope modal(e);
+        if (!resize_dialog(e.wnd, e.w, e.h, nw, nh)) return;
+    }
+    if ((nw == e.w && nh == e.h) || !resize_size_ok(nw, nh)) return;
+    HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    auto px = resampled(e, nw, nh);
+    SetCursor(old);
+    if (!px) {
+        MessageBoxW(e.wnd, L"The picture couldn't be resized: not enough memory for it.", L"Explorer Plus",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+    double sx = (double)nw / e.w, sy = (double)nh / e.h;
+    checkpoint(e);                          // (the picture and the objects before: one undo step)
+    for (auto& s : e.shapes) {
+        shape_scale(s, sx, sy);
+        if (s.kind == ShapeKind::Text) measure_text(s);
+    }
+    e.px = std::move(px);
+    e.w = nw;
+    e.h = nh;
+    picture_changed(e);
+    if (e.sel >= 0) select(e, e.sel);       // (the toolbar: its width and size now)
+}
+
+// ------------------------------------------------------------------
+// Open: another picture, in an editor of its own
+// ------------------------------------------------------------------
+void open_picture(Editor& e) {
+    if (e.edit) end_text(e, true);
+    if (e.drag != Editor::Drag::None || e.modal) return;
+    ModalScope modal(e);
+    IFileOpenDialog* d = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return;
+    std::wstring spec;
+    for (const auto& x : image_extensions()) {
+        if (!spec.empty()) spec += L';';
+        spec += L'*' + x;
+    }
+    const COMDLG_FILTERSPEC types[] = { { L"Pictures", spec.c_str() }, { L"All files", L"*.*" } };
+    d->SetFileTypes(ARRAYSIZE(types), types);
+    d->SetFileTypeIndex(1);
+    d->SetTitle(L"Open picture");
+    FILEOPENDIALOGOPTIONS opts = 0;
+    d->GetOptions(&opts);
+    d->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST);
+    // its own picture's folder; a screenshot's: Pictures, unless the dialog remembers another
+    IShellItem* folder = nullptr;
+    if (!e.path.empty()) {
+        std::wstring dir = e.path.substr(0, e.path.find_last_of(L"\\/"));
+        if (SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&folder)))) d->SetFolder(folder);
+    } else if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Pictures, KF_FLAG_DEFAULT, nullptr, IID_PPV_ARGS(&folder)))) {
+        d->SetDefaultFolder(folder);
+    }
+    if (folder) folder->Release();
+    std::wstring file;
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(d->Show(e.wnd)) && SUCCEEDED(d->GetResult(&item))) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) { file = p; CoTaskMemFree(p); }
+        item->Release();
+    }
+    d->Release();
+    if (!file.empty()) imageedit_open_file(file);
+}
+
 // a button pressed (released over it)
 void menu_choice(Editor& e, int b) {
     if (b >= B_COLOR && b < B_COLOR + kColorCount) { set_color(e, kColors[b - B_COLOR]); return; }
@@ -1292,6 +1825,8 @@ void menu_choice(Editor& e, int b) {
         case B_UNDO: undo_redo(e, true); break;
         case B_REDO: undo_redo(e, false); break;
         case B_DELETE: delete_selected(e); break;
+        case B_RESIZE: resize(e); break;
+        case B_OPEN: open_picture(e); break;
         case B_COPY: copy(e); break;
         case B_SAVE: save(e); break;
         case B_SAVEAS: save_as(e); break;
@@ -1307,6 +1842,8 @@ bool key(Editor& e, UINT vk) {
             case 'Y': undo_redo(e, false); return true;
             case 'C': copy(e); return true;
             case 'S': if (shift) save_as(e); else save(e); return true;
+            case 'O': open_picture(e); return true;
+            case 'R': resize(e); return true;
         }
         return false;
     }
@@ -1389,6 +1926,8 @@ const wchar_t* tip_text(int b) {
         case B_UNDO: return L"Undo (Ctrl+Z)";
         case B_REDO: return L"Redo (Ctrl+Y)";
         case B_DELETE: return L"Delete (Del)";
+        case B_RESIZE: return L"Resize the picture (Ctrl+R)";
+        case B_OPEN: return L"Open a picture (Ctrl+O)";
         case B_COPY: return L"Copy (Ctrl+C)";
         case B_SAVE: return L"Save (Ctrl+S)";
         case B_SAVEAS: return L"Save as (Ctrl+Shift+S)";
@@ -1469,6 +2008,16 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_COMMAND:
             if ((HWND)lp == e.edit && e.edit && HIWORD(wp) == EN_CHANGE) fit_text_box(e);
+            else if (!lp && e.drag == Editor::Drag::None && !e.modal) {
+                // (the toolbar's commands by message: tests drive them so)
+                switch (LOWORD(wp)) {
+                    case IDM_EDITOR_OPEN: open_picture(e); break;
+                    case IDM_EDITOR_RESIZE: resize(e); break;
+                    case IDM_EDITOR_SAVE: save(e); break;
+                    case IDM_EDITOR_UNDO: undo_redo(e, true); break;
+                    case IDM_EDITOR_REDO: undo_redo(e, false); break;
+                }
+            }
             return 0;
         case WM_CTLCOLOREDIT:
             if ((HWND)lp == e.edit && e.edit) {
@@ -1507,6 +2056,7 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_CLOSE:
+            if (e.modal) return 0;          // (its dialog first: the editor is still in use under it)
             if (e.drag == Editor::Drag::Stroke) end_drag(e, true);
             if (can_close(e)) DestroyWindow(hwnd);
             return 0;

@@ -255,6 +255,44 @@ if fly:
     app.screenshot(os.path.join(shots, '04_flyout.png'))
     u.PostMessageW(fly, WM_KEYDOWN, 0x1B, 0)      # Esc
 check('Esc closes the compact menu', wait_for(lambda: app.flyout() is None, 3))
+# "Customize this menu...": the menu's entries as a checklist, the hidden one unticked. Cancel
+# changes nothing; ticking it and OK drops its rule; unticking it and OK hides it again.
+def ini_text():
+    return open(ini, 'rb').read().decode('utf-16', 'replace')
+def customize(change, button):
+    """Opens the checklist on b.txt, `change(lv, rows)`, presses `button`: its rows or []."""
+    app.select_name('b.txt')
+    dlg = app.open_customize()
+    if not dlg:
+        return []
+    lv = next((c for c in children(dlg) if cls(c) == 'SysListView32'), None)
+    rows = app.checklist(lv) if lv else []
+    if lv and change:
+        change(lv, [t for t, _ in rows])
+    b = next((c for c in children(dlg) if cls(c) == 'Button' and text(c).replace('&', '') == button), None)
+    if b:
+        send(b, 0x00F5, 0, 0)                                        # BM_CLICK
+    wait_for(lambda: not u.IsWindow(dlg), 3)
+    return rows
+def tick(name, on):
+    return lambda lv, names: name in names and app.set_ticked(lv, names.index(name), on)
+before = ini_text()
+rows = customize(tick('Properties', False), 'Cancel')
+check('Customize this menu... opens the checklist of the menu\'s entries',
+      {'Properties', 'Open', 'Create shortcut', 'Send to'} <= {t for t, _ in rows}, rows)
+check('... the hidden entry unticked, the rest ticked', rows and all(on == (t != 'Create shortcut') for t, on in rows), rows)
+check('... Cancel changes nothing', ini_text() == before, ini_text())
+customize(tick('Create shortcut', True), 'OK')
+check('ticked and OK: its hide rule goes', 'Create shortcut' not in ini_text() and 'hide1=' not in ini_text(), ini_text())
+fly = app.open_context_flyout()
+check('... and the compact menu shows it again', 'Create shortcut' in (app.flyout_entries(fly) if fly else []))
+app.close_menus()
+customize(tick('Create shortcut', False), 'OK')
+check('unticked and OK: hidden again', 'hide1=' in ini_text(), ini_text())
+fly = app.open_context_flyout()
+entries = app.flyout_entries(fly) if fly else []
+check('... and the compact menu leaves it out', fly and 'Create shortcut' not in entries and 'Properties' in entries, entries)
+app.close_menus()
 # access key: "Copy &as path" puts the quoted path on the clipboard. (The menu closes when
 # another program takes the foreground, as menus do: someone using the desktop meanwhile
 # gets the try repeated.)
@@ -1401,6 +1439,72 @@ p = player()
 if p:
     u.PostMessageW(p, 0x0010, 0, 0)                                      # WM_CLOSE
 check('the player closes, the app stays', wait_for(lambda: player() is None, 5) and app.proc.poll() is None)
+
+# the picture editor: Edit picture in the compact menu; Resize (its dialog: pixels or percent,
+# the aspect ratio kept) written by Save, undone as one step; Open brings another picture up in
+# an editor of its own. Its toolbar's commands come as WM_COMMAND (IDM_EDITOR_*).
+def editors():
+    return [h for h in winauto.top_windows(app.proc.pid) if cls(h) == 'ExplorerPlusEditor' and u.IsWindowVisible(h)]
+def editor_titled(name):
+    return next((h for h in editors() if text(h).lstrip('*').startswith(name + ' - ')), None)
+def png_size(path):
+    with open(path, 'rb') as f:
+        head = f.read(24)
+    return struct.unpack('>II', head[16:24]) if head[12:16] == b'IHDR' else None
+def editor_cmd(h, name):
+    u.PostMessageW(h, 0x0111, R[name], 0)                                  # WM_COMMAND
+a_png = os.path.join(pics, 'a.png')
+entries = media_entry('a.png', 'Edit picture')
+ed = wait_for(lambda: editor_titled('a.png'), 5) and editor_titled('a.png')
+check('Edit picture opens the picture editor', 'Edit picture' in entries and ed, (entries, [text(h) for h in editors()]))
+if ed:
+    editor_cmd(ed, 'IDM_EDITOR_RESIZE')
+    rs = wait_for(lambda: shown(lambda h: cls(h) == 'ExplorerPlusResize'), 5) and shown(lambda h: cls(h) == 'ExplorerPlusResize')
+    wbox, hbox = (winauto.child_by_id(rs, i) for i in (103, 104)) if rs else (None, None)
+    check('Resize shows the picture\'s size', rs and text(wbox) == '8' and text(hbox) == '8',
+          (rs, wbox and text(wbox), hbox and text(hbox)))
+    if rs:
+        # (closed under its dialog, the editor once went while the dialog still used it)
+        u.PostMessageW(ed, 0x0010, 0, 0)                                   # WM_CLOSE
+        time.sleep(0.5)
+        check('...the editor stays while its Resize dialog is up', u.IsWindow(ed) and u.IsWindow(rs) and app.proc.poll() is None)
+        buf = ctypes.create_unicode_buffer('20')
+        send(wbox, WM_SETTEXT, 0, ctypes.addressof(buf))
+        check('...the height follows the width (the aspect ratio kept)', text(hbox) == '20', text(hbox))
+        send(winauto.child_by_id(rs, 102), 0x00F5, 0, 0)                   # BM_CLICK: Percent
+        check('...Percent shows the same size in percent', (text(wbox), text(hbox)) == ('250', '250'),
+              (text(wbox), text(hbox)))
+        buf = ctypes.create_unicode_buffer('200')
+        send(wbox, WM_SETTEXT, 0, ctypes.addressof(buf))
+        u.PostMessageW(winauto.child_by_id(rs, 1), 0x00F5, 0, 0)          # OK
+    check('...OK closes it, the picture changed', wait_for(lambda: not shown(lambda h: cls(h) == 'ExplorerPlusResize')
+                                                         and text(ed).startswith('*a.png'), 5), text(ed))
+    editor_cmd(ed, 'IDM_EDITOR_SAVE')
+    check('Save writes the picture at its new size',
+          wait_for(lambda: not text(ed).startswith('*') and png_size(a_png) == (16, 16), 5), (text(ed), png_size(a_png)))
+    editor_cmd(ed, 'IDM_EDITOR_UNDO')
+    wait_for(lambda: text(ed).startswith('*'), 3)
+    editor_cmd(ed, 'IDM_EDITOR_SAVE')
+    check('Undo takes the resize back (saved: its own size again)',
+          wait_for(lambda: not text(ed).startswith('*') and png_size(a_png) == (8, 8), 5), (text(ed), png_size(a_png)))
+    # Open: the Open dialog, its file name box given c.png
+    editor_cmd(ed, 'IDM_EDITOR_OPEN')
+    od = wait_for(lambda: shown(lambda h: cls(h) == '#32770' and text(h) == 'Open picture'), 15) and \
+        shown(lambda h: cls(h) == '#32770' and text(h) == 'Open picture')
+    name_box = next((c for c in children(od) if cls(c) == 'Edit' and u.GetDlgCtrlID(c) == 1148), None) if od else None
+    check('Open shows the Open dialog', od and name_box, (od, name_box))
+    if name_box:
+        buf = ctypes.create_unicode_buffer(os.path.join(pics, 'c.png'))
+        send(name_box, WM_SETTEXT, 0, ctypes.addressof(buf))
+        u.PostMessageW(winauto.child_by_id(od, 1), 0x00F5, 0, 0)          # Open
+    elif od:
+        u.PostMessageW(od, 0x0010, 0, 0)
+    check('...the picture chosen opens in an editor of its own',
+          wait_for(lambda: editor_titled('c.png') and editor_titled('a.png'), 10), [text(h) for h in editors()])
+for h in editors():
+    u.PostMessageW(h, 0x0010, 0, 0)                                        # WM_CLOSE (saved: nothing asked)
+check('...the editors close, the app stays', wait_for(lambda: not editors(), 5) and app.proc.poll() is None,
+      [text(h) for h in editors()])
 app.close()
 check('exits cleanly after the player', app.proc.returncode == 0, app.proc.returncode)
 raw = open(ini_player, 'rb').read() if os.path.exists(ini_player) else b''
