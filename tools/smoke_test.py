@@ -115,6 +115,7 @@ if os.path.exists(ini):
 # find items by their full file name
 with open(ini, 'w', encoding='utf-16') as f:
     f.write('[contextmenu]\npromote1=Send to|%SystemRoot%\\System32\\shell32.dll,4\n'
+            'hide1=Create shortcut\n'
             '[prefs]\nshowExtensions=1\n')
 uni = os.path.join(data, 'Stažené = [x]; 50%')     # non-ASCII + INI-hostile characters
 os.makedirs(uni)
@@ -246,7 +247,8 @@ check('copy/paste creates "a - Copy.txt"',
 app.select_name('b.txt')
 fly = app.open_context_flyout()
 entries = app.flyout_entries(fly) if fly else []
-check('compact context menu opens', bool(fly) and entries[-1:] == ['Show more options'], entries)
+check('compact context menu opens', bool(fly) and entries[-1:] == ['Customize this menu...'], entries)
+check('a hidden entry is left out of the compact menu', 'Create shortcut' not in entries, entries)
 check('compact menu lists Open / Properties', 'Open' in entries and 'Properties' in entries, entries)
 check('a promoted classic item is listed', 'Send to' in entries, entries)
 if fly:
@@ -285,7 +287,7 @@ fly = slow.open_context_flyout()
 shown_after = time.time() - t0
 first = slow.flyout_entries(fly) if fly else []
 check('slow PC: the compact menu shows before its menu is built',
-      bool(fly) and shown_after < 1.2 and 'Open' not in first and 'Show more options' in first, (shown_after, first))
+      bool(fly) and shown_after < 1.2 and 'Open' not in first and 'Customize this menu...' in first, (shown_after, first))
 check('slow PC: ... and takes its entries when they come',
       bool(fly) and wait_for(lambda: 'Open' in slow.flyout_entries(fly), 5), slow.flyout_entries(fly) if fly else [])
 slow.close_menus()
@@ -346,7 +348,7 @@ else:
 app.command(IDM['SELNONE'])
 fly = app.open_context_flyout()
 entries = app.flyout_entries(fly) if fly else []
-check('background compact menu', all(s in entries for s in ('View', 'Sort by', 'Group by', 'New', 'Show more options')),
+check('background compact menu', all(s in entries for s in ('View', 'Sort by', 'Group by', 'New', 'Customize this menu...')),
       entries)
 app.close_menus()
 # its View submenu: Down to "View", Right opens it as a classic popup; choosing List
@@ -441,15 +443,16 @@ check('the bar\'s "..." menu has Dual pane, Folder sizes, Text size',
 check('the bar\'s "..." menu has "Hide command bar"', choose(menu, items, 'Hide command bar'), items)
 check('"Hide command bar" hides the row', wait_for(lambda: not cmdbar_visible(), 3))
 
-# classic context menu through "Show more options"
+# classic context menu (Shift): the full menu, hidden entries too
 app.select_name('b.txt')
-mw, hm = app.open_keyboard_context_menu()
+mw, hm = app.open_classic_context_menu()
 items = menu_items(hm) if hm else []
 check('item context menu opens', bool(items), items)
 if mw:
     app.screenshot(os.path.join(shots, '04_ctxmenu.png'))
 send_to = [i for i, s in enumerate(items) if s.startswith('Send to')]
 check('menu has Send to / Properties', send_to and any('Properties' in s for s in items))
+check('the classic menu has the entry the compact one hides', any(s.replace('&', '') == 'Create shortcut' for s in items), items)
 app.close_menus()
 
 # new folder: created, selected and put into rename mode
@@ -1409,10 +1412,10 @@ sound_queue, separator, picture_queue = kept.partition('[queue2]')
 def kept_paths(section):
     pairs = (line.split('=', 1) for line in section.splitlines() if '=' in line)
     return [os.path.basename(value.split('\t', 1)[0]) for key, value in pairs if key.isdigit()]
-check('View starts a new tab and preserves the earlier queue',
-      bool(separator) and '[queue1]' in sound_queue
-      and sorted(kept_paths(sound_queue)) == ['one.wav', 'one.wav', 'two.wav', 'two.wav']
-      and kept_paths(picture_queue) == ['a.png', 'b.png', 'c.png'],
+# (View, as Play, opens a temporary tab: not kept unless the user keeps it)
+check('View starts a temporary tab and preserves the earlier queue',
+      not separator and '[queue1]' in sound_queue
+      and sorted(kept_paths(sound_queue)) == ['one.wav', 'one.wav', 'two.wav', 'two.wav'],
       kept[:800])
 
 failed = [n for n, ok in results if not ok]

@@ -1,6 +1,7 @@
 // Unit tests for the pure text handling: the settings INI document and the command
 // line / typed path parsing. Run: ctest --test-dir build (or build\explorer-plus-tests.exe)
 #include "ini.h"
+#include "menurules.h"
 #include "cmdline.h"
 #include "playlist.h"
 #include "mediadata.h"
@@ -174,6 +175,47 @@ static void command_line() {
 
 // ------------------------------------------------------------------
 // the Notepad's files and remembered tabs
+
+// ------------------------------------------------------------------
+// the compact context menu's hidden entries
+
+static void menu_rules() {
+    CHECK_EQ(menu_plain_text(L"Copy &as path\tCtrl+Shift+C"), L"Copy as path");
+    CHECK_EQ(menu_plain_text(L"Tom && Jerry"), L"Tom & Jerry");
+    // a rule matches the key (the verb) or the text, ignoring case and '&'
+    std::vector<std::wstring> rules = { L"copyaspath", L"Send to", L"  7-zip " };
+    CHECK(menu_rule_hides(rules, L"copyaspath", L"Copy &as path"));
+    CHECK(menu_rule_hides(rules, L"", L"Se&nd to"));
+    CHECK(menu_rule_hides(rules, L"7-Zip", L"7-Zip"));
+    CHECK(!menu_rule_hides(rules, L"properties", L"Properties"));
+    CHECK(!menu_rule_hides(rules, L"", L""));
+    CHECK(menu_rule_hides({ L"Copy as path" }, L"copyaspath", L"Copy &as path"));     // (hand-written: its text)
+    // the checklist of one menu: its entries' rules as ticked, the others' kept
+    std::vector<MenuChoice> choices = {
+        { L"copyaspath", L"Copy as path", true },          // shown again: its rule goes
+        { L"Send to", L"Send to", false },                  // still hidden: its rule stays
+        { L"delete", L"Delete", false },                    // newly hidden: by its key
+        { L"properties", L"Properties", true },
+    };
+    std::vector<std::wstring> next = menu_rules_update({ L"copyaspath", L"Send to", L"Pin to Start" }, choices);
+    CHECK((next == std::vector<std::wstring>{ L"Send to", L"Pin to Start", L"delete" }));
+    CHECK(menu_rules_update(next, choices) == next);         // (no change: the same rules)
+    // written in place of the old hide lines; promotions and comments kept
+    IniDoc d = ini_parse(L"[contextmenu]\r\n; promoted\r\npromote1=7-Zip\r\nhide1=old\r\nhide2=older\r\n[prefs]\r\nx=1\r\n");
+    CHECK((menu_rules_read(d) == std::vector<std::wstring>{ L"old", L"older" }));
+    menu_rules_write(d, { L"Send to", L"delete" });
+    CHECK((menu_rules_read(d) == std::vector<std::wstring>{ L"Send to", L"delete" }));
+    CHECK(d.get(L"contextmenu", L"promote1") && *d.get(L"contextmenu", L"promote1") == L"7-Zip");
+    CHECK(d.get(L"prefs", L"x") != nullptr);
+    std::wstring text = ini_serialize(d);
+    CHECK(text.find(L"; promoted") != std::wstring::npos && text.find(L"old") == std::wstring::npos);
+    menu_rules_write(d, {});
+    CHECK(menu_rules_read(d).empty() && d.get(L"contextmenu", L"promote1"));
+    // a file without the section: made, with a comment saying what the lines are
+    IniDoc e;
+    menu_rules_write(e, { L"Edit" });
+    CHECK((menu_rules_read(e) == std::vector<std::wstring>{ L"Edit" }) && ini_serialize(e).find(L"; entries") != std::wstring::npos);
+}
 
 static void text_files() {
     // encodings: by the BOM, by zero bytes (UTF-16 without one), UTF-8 where valid, else ANSI
@@ -1608,6 +1650,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     fuzz();
     user_choice();
+    menu_rules();
     text_files();
     note_sessions();
     text_file_saves();

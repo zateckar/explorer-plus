@@ -18,6 +18,7 @@ struct FlyEntry {
     bool disabled = false;
     bool checked = false;           // a check mark in the icon slot (toggles)
     HMENU sub = nullptr;            // Submenu: shown as a classic popup (not owned)
+    std::wstring key;               // what hide rules know it by (its verb, else its text); empty: never hidden
 };
 
 struct FlyButton {
@@ -25,6 +26,7 @@ struct FlyButton {
     wchar_t glyph = 0;
     std::wstring tip;               // accessible name / tooltip ("Cut (Ctrl+X)")
     bool disabled = false;
+    std::wstring key;               // as FlyEntry's (its verb)
 };
 
 // Contents that come later: once `ready` (an event) is set, `fill` gives the open menu its

@@ -74,6 +74,8 @@ add_executable(explorer-plus WIN32
     src/navigation.cpp
     src/fileops.cpp
     src/contextmenu.cpp
+    src/menurules.cpp
+    src/menucustom.cpp
     src/dnd.cpp
     src/watcher.cpp
     src/thumbs.cpp
@@ -177,7 +179,7 @@ target_link_libraries(explorer-plus PRIVATE
 option(EXPLORERPLUS_TESTS "Build the unit tests" ON)
 if(EXPLORERPLUS_TESTS)
     enable_testing()
-    add_executable(explorer-plus-tests tests/unit_tests.cpp src/ini.cpp src/cmdline.cpp src/playlist.cpp src/mediadata.cpp src/shapes.cpp src/imageformats.cpp src/userchoice.cpp src/textfile.cpp src/syntax.cpp src/textops.cpp)
+    add_executable(explorer-plus-tests tests/unit_tests.cpp src/ini.cpp src/cmdline.cpp src/playlist.cpp src/mediadata.cpp src/shapes.cpp src/imageformats.cpp src/userchoice.cpp src/textfile.cpp src/syntax.cpp src/textops.cpp src/menurules.cpp)
     target_include_directories(explorer-plus-tests PRIVATE src)
     target_compile_options(explorer-plus-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
     target_compile_definitions(explorer-plus-tests PRIVATE UNICODE _UNICODE)

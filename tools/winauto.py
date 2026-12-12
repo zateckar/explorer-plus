@@ -423,20 +423,33 @@ class App:
         u.GetWindowTextW(h, buf, 4096)
         return [s for s in buf.value.split('\n') if s]
 
-    def open_keyboard_context_menu(self):
-        """The classic menu through the flyout's "Show more options" (last entry);
-        returns (menu_hwnd, hmenu) or (None, None)."""
-        fly = self.open_context_flyout()
-        if not fly:
+    def open_classic_context_menu(self):
+        """The classic (full) menu, as Shift+F10 opens it; returns (menu_hwnd, hmenu) or
+        (None, None). Shift is held in the app's UI thread's own key state (attached input
+        + SetKeyboardState), not sent as real input, and released once the menu is up."""
+        tid = u.GetWindowThreadProcessId(self.hwnd, None)
+        me = ctypes.windll.kernel32.GetCurrentThreadId()
+        if not u.AttachThreadInput(me, tid, True):
             return None, None
-        u.PostMessageW(fly, WM_KEYDOWN, 0x23, 0)     # End
-        u.PostMessageW(fly, WM_KEYDOWN, 0x0D, 0)     # Enter
-        for _ in range(20):
-            time.sleep(0.25)
-            for h in top_windows(self.proc.pid):
-                if cls(h) == '#32768' and u.IsWindowVisible(h):
-                    return h, send(h, MN_GETHMENU, 0, 0)
-        return None, None
+        state = (ctypes.c_ubyte * 256)()
+        found = (None, None)
+        try:
+            u.GetKeyboardState(state)
+            saved = bytes(state)
+            state[0x10] = state[0xA0] = 0x80                    # VK_SHIFT, VK_LSHIFT
+            u.SetKeyboardState(state)
+            u.PostMessageW(self.hwnd, WM_CONTEXTMENU, self.list, 0xFFFFFFFF)
+            for _ in range(40):
+                time.sleep(0.25)
+                h = next((h for h in top_windows(self.proc.pid)
+                          if cls(h) == '#32768' and u.IsWindowVisible(h)), None)
+                if h:
+                    found = (h, send(h, MN_GETHMENU, 0, 0))
+                    break
+        finally:
+            u.SetKeyboardState((ctypes.c_ubyte * 256).from_buffer_copy(saved))
+            u.AttachThreadInput(me, tid, False)
+        return found
 
     def close_menus(self):
         fly = self.flyout()

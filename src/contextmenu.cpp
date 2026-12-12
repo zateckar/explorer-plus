@@ -7,6 +7,7 @@
 #include "tree.h"
 #include "cmdbar.h"
 #include "flyout.h"
+#include "menucustom.h"
 #include "settings.h"
 #include "theme.h"
 #include "perf.h"
@@ -28,7 +29,7 @@
 
 // ------------------------------------------------------------------
 // Shell context-menu hosting (classic IContextMenu, which is what Explorer's
-// "Show more options" menu is). Shell items get ids [kIdFirst, kIdLast]; the app's
+// "Show more options" menu is; here Shift+right-click shows it). Shell items get ids [kIdFirst, kIdLast]; the app's
 // own entries use IDM_* command ids, which all lie above kIdLast.
 // ------------------------------------------------------------------
 
@@ -258,6 +259,9 @@ static void invoke_id(HWND hwnd, IContextMenu* cm, UINT id, POINT pt, PCIDLIST_A
 static const UINT kFlyMore = 0x8001, kFlyNewTab = 0x8002, kFlyNewWindow = 0x8003;
 static const UINT kFlyPlay = 0x8004, kFlyEnqueue = 0x8005, kFlyPlaylist = 0x8006, kFlyEditPicture = 0x8007;
 static const UINT kFlyNotepad = 0x8008, kFlySyncNow = 0x8009, kFlySyncExclude = 0x800A, kFlySyncVersions = 0x800B;
+static const UINT kFlyCustomize = 0x800C;
+// (kFlyMore: the classic menu instead - Shift held. The compact menu has no entry for it: Shift
+// shows the full menu, the entries it hides included)
 
 struct ShellEntry {
     UINT id = 0;
@@ -326,11 +330,13 @@ static FlyEntry fly_item(UINT id, const std::wstring& text, wchar_t glyph, const
     f.text = text;
     f.glyph = glyph;
     f.accel = accel;
+    f.key = menu_plain_text(text);
     return f;
 }
 
 static FlyEntry fly_from(const ShellEntry& e, wchar_t glyph, const wchar_t* accel = L"", bool appIcon = false) {
     FlyEntry f = fly_item(e.id, e.text, glyph, accel);
+    if (!e.verb.empty()) f.key = e.verb;
     if (f.accel.empty())
         if (size_t tab = e.text.find(L'\t'); tab != std::wstring::npos) f.accel = e.text.substr(tab + 1);
     if (e.submenu) { f.kind = FlyEntry::Submenu; f.sub = e.sub; }   // (no sub yet: opens once the menu is built)
@@ -351,7 +357,44 @@ static void fly_separator(std::vector<FlyEntry>& list) {
 
 static void fly_finish(std::vector<FlyEntry>& list) {
     fly_separator(list);
-    list.push_back(fly_item(kFlyMore, L"Show more options", L'\xE712', L"Shift+F10"));
+    list.push_back(fly_item(kFlyCustomize, L"Customize this menu...", L'\xE771'));
+    list.back().key.clear();                         // (never hidden: the way back)
+}
+
+// an icon-row button's name: its tooltip without the shortcut ("Cut (Ctrl+X)": "Cut")
+static std::wstring button_name(const FlyButton& b) { return b.tip.substr(0, b.tip.find(L" (")); }
+
+// the user's hidden entries (settings' [contextmenu] hide lines) taken out; the separators
+// left at the top or doubled go too
+static void fly_hide(std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
+    std::vector<std::wstring> rules = settings_menu_hidden();
+    if (rules.empty()) return;
+    row.erase(std::remove_if(row.begin(), row.end(),
+                             [&](const FlyButton& b) { return !b.key.empty() && menu_rule_hides(rules, b.key, button_name(b)); }),
+              row.end());
+    std::vector<FlyEntry> kept;
+    for (auto& e : list) {
+        if (e.kind == FlyEntry::Separator) {
+            if (!kept.empty() && kept.back().kind != FlyEntry::Separator) kept.push_back(e);
+        } else if (e.key.empty() || !menu_rule_hides(rules, e.key, e.text)) {
+            kept.push_back(e);
+        }
+    }
+    while (!kept.empty() && kept.back().kind == FlyEntry::Separator) kept.pop_back();
+    list.swap(kept);
+}
+
+// "Customize this menu...": the checklist of everything the menu has (`row`, `list`: as
+// built, nothing hidden); true when the choices changed
+static bool fly_customize(HWND hwnd, const std::vector<FlyButton>& row, const std::vector<FlyEntry>& list) {
+    std::vector<std::wstring> rules = settings_menu_hidden();
+    std::vector<MenuChoice> buttons, entries;
+    for (auto& b : row)
+        if (!b.key.empty()) buttons.push_back({ b.key, button_name(b), !menu_rule_hides(rules, b.key, button_name(b)) });
+    for (auto& e : list)
+        if (e.kind != FlyEntry::Separator && !e.key.empty())
+            entries.push_back({ e.key, menu_plain_text(e.text), !menu_rule_hides(rules, e.key, e.text) });
+    return menu_customize(hwnd, buttons, entries);
 }
 
 // settings' [contextmenu] promotions: "<text or verb>[|<icon file>[,<index>]]"
@@ -459,10 +502,10 @@ struct AppEntries {
     SyncMenu sync;
 };
 
-// The compact menu's row and entries, from the shell menu's `items`. Icons loaded for it
-// land in `icons` (caller frees).
+// The compact menu's row and entries, from the shell menu's `items`, the user's hidden ones
+// left out (`all`: kept - the checklist's). Icons loaded for it land in `icons` (caller frees).
 static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& app, std::vector<HICON>& icons,
-                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
+                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list, bool all = false) {
     bool folder = app.folder, picture = app.picture, text = app.text;
     PlayerOffer media = app.media;
     const SyncMenu& sync = app.sync;
@@ -472,7 +515,7 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
         { L"delete", L'\xE74D', L"Delete (Delete)" },
     };
     for (auto& b : kRow)
-        if (auto e = find_verb(items, b.verb)) row.push_back({ e->id, b.glyph, b.tip, e->disabled });
+        if (auto e = find_verb(items, b.verb)) row.push_back({ e->id, b.glyph, b.tip, e->disabled, e->verb });
 
     std::vector<const ShellEntry*> used;
     fly_promoted(list, items, icons, used);
@@ -528,10 +571,11 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
     }
     fly_other_commands(list, items, used);
     fly_finish(list);
+    if (!all) fly_hide(row, list);
 }
 
-// The compact flyout first (`flyout` builds and tracks it); "Show more options",
-// or Shift held (Shift+right-click, Shift+F10), shows the classic menu `m`.
+// The compact flyout first (`flyout` builds and tracks it); Shift held (Shift+right-click,
+// Shift+F10) shows the classic menu `m` (built with CMF_EXTENDED then: the full one).
 template <class Flyout>
 static UINT track(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, Flyout&& flyout) {
     ActiveMenu active(cm);
@@ -1053,8 +1097,22 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
             id = wait_menu(*job, kWaitChosen) && job->menu ? built_id(*job, chosen) : 0;
             if (!id) MessageBeep(MB_ICONASTERISK);
         }
+        if (id == kFlyCustomize) {
+            // (the checklist: the menu as built, all of it - not the remembered entries)
+            if (wait_menu(*job, kWaitChosen)) {
+                std::vector<FlyButton> r;
+                std::vector<FlyEntry> l;
+                std::vector<HICON> more;
+                item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, more, r, l, true);
+                fly_customize(hwnd, r, l);
+                for (HICON ic : more) DestroyIcon(ic);
+            } else {
+                MessageBeep(MB_ICONASTERISK);
+            }
+            id = 0;
+        }
     }
-    if (classic || id == kFlyMore) {
+    if (classic) {
         bool built = wait_menu(*job, kWaitChosen);
         id = built && job->menu ? TrackPopupMenuEx(job->menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr) : 0;
         if (!built) MessageBeep(MB_ICONASTERISK);
@@ -1160,7 +1218,7 @@ void show_tree_context_menu(HWND hwnd, POINT pt, PCIDLIST_ABSOLUTE abs) {
             FAILED(desk->CreateViewObject(hwnd, IID_PPV_ARGS(cm.put()))) || !cm) return;
         QuietMenu quiet(cm.get());
         HMENU m = CreatePopupMenu();
-        if (SUCCEEDED(cm->QueryContextMenu(m, 0, kIdFirst, kIdLast, CMF_NORMAL))) {
+        if (SUCCEEDED(cm->QueryContextMenu(m, 0, kIdFirst, kIdLast, CMF_NORMAL | (key_down(VK_SHIFT) ? CMF_EXTENDED : 0)))) {
             UINT id = track(hwnd, cm.get(), m, pt);
             quiet.done();
             if (id >= kIdFirst && id <= kIdLast) invoke_id(hwnd, cm.get(), id, pt, abs);
@@ -1234,8 +1292,8 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     std::vector<ShellEntry> items;
     if (cm) items = menu_entries(cm, m, shellFrom);
     auto paste = find_verb(items, L"paste");
-    if (paste) row.push_back({ paste->id, L'\xE77F', L"Paste (Ctrl+V)", paste->disabled });
-    else if (clipboard_has_files()) row.push_back({ IDM_EDIT_PASTE, L'\xE77F', L"Paste (Ctrl+V)" });
+    if (paste) row.push_back({ paste->id, L'\xE77F', L"Paste (Ctrl+V)", paste->disabled, paste->verb });
+    else if (clipboard_has_files()) row.push_back({ IDM_EDIT_PASTE, L'\xE77F', L"Paste (Ctrl+V)", false, L"paste" });
     std::vector<HICON> icons;
     std::vector<const ShellEntry*> used;
     fly_promoted(list, items, icons, used);
@@ -1262,7 +1320,14 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     if (paste) used.push_back(paste);
     fly_other_commands(list, items, used);
     fly_finish(list);
-    UINT id = flyout_track(hwnd, pt, row, list);
+    std::vector<FlyButton> shownRow = row;
+    std::vector<FlyEntry> shown = list;
+    fly_hide(shownRow, shown);
+    UINT id = flyout_track(hwnd, pt, shownRow, shown);
+    if (id == kFlyCustomize) {
+        fly_customize(hwnd, row, list);
+        id = 0;
+    }
     for (HICON ic : icons) DestroyIcon(ic);
     return id;
 }
@@ -1286,7 +1351,9 @@ void show_bg_context_menu(HWND hwnd, POINT pt) {
     if (SUCCEEDED(bind_list(g_pane->current, IID_PPV_ARGS(psf.put()))) && psf)
         psf->CreateViewObject(hwnd, IID_PPV_ARGS(cm.put()));
     QuietMenu quiet(cm.get());
-    if (cm && FAILED(cm->QueryContextMenu(m, fixed, kIdFirst, kIdLast, CMF_NORMAL))) {
+    // (Shift: the classic menu, the full one)
+    UINT flags = CMF_NORMAL | (key_down(VK_SHIFT) ? CMF_EXTENDED : 0);
+    if (cm && FAILED(cm->QueryContextMenu(m, fixed, kIdFirst, kIdLast, flags))) {
         quiet.done();
         cm.reset();
     }

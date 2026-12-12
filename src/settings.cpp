@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "ini.h"
+#include "menurules.h"
 #include <algorithm>
 #include <functional>
 #include <map>
@@ -326,7 +327,7 @@ std::vector<std::wstring> settings_menu_promotions() {
         if (f.find(std::wstring(L"contextmenu"))) return;      // another window wrote it meanwhile
         IniSection* s = f.find(L"contextmenu", true);
         IniLine c;
-        c.raw = L"; items from \"Show more options\" to list in the compact menu: text or verb, optional |icon file,index";
+        c.raw = L"; items from the full menu (Shift+right-click) to list in the compact menu: text or verb, optional |icon file,index";
         s->lines.push_back(c);
         for (size_t i = 0; i < out.size(); ++i) {
             IniLine l;
@@ -335,6 +336,18 @@ std::vector<std::wstring> settings_menu_promotions() {
         }
     });
     return out;
+}
+
+std::vector<std::wstring> settings_menu_hidden() {
+    std::wstring p = ini_path();       // (read each time, as the promotions)
+    if (p.empty()) return {};
+    return menu_rules_read(read_doc(p));
+}
+
+bool settings_set_menu_hidden(const std::vector<std::wstring>& rules) {
+    if (ini_path().empty()) return false;
+    settings_menu_promotions();        // (the section's defaults first: written only to a file without it)
+    return update_file([&](IniDoc& d) { menu_rules_write(d, rules); });
 }
 
 std::vector<std::wstring> settings_tree_pins() {
