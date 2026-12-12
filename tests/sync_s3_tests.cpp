@@ -59,6 +59,21 @@ void test_sigv4() {
     CHECK(sigv4::uri_encode("a b/c~d*", true) == "a%20b/c~d%2A");
 }
 
+void test_endpoint_policy() {
+    CHECK(s3_endpoint_secure(L""));
+    CHECK(s3_endpoint_secure(L"https://s3.eu-central-1.amazonaws.com"));
+    CHECK(s3_endpoint_secure(L"HTTPS://minio.example.com:9000/"));
+    CHECK(s3_endpoint_secure(L"minio.example.com"));
+    CHECK(s3_endpoint_secure(L"http://127.0.0.1:9000"));
+    CHECK(s3_endpoint_secure(L"http://localhost:9000/"));
+    CHECK(s3_endpoint_secure(L"http://[::1]:9000"));
+    CHECK(!s3_endpoint_secure(L"http://minio.example.com"));
+    CHECK(!s3_endpoint_secure(L"http://localhost.example.com"));
+    CHECK(!s3_endpoint_secure(L"http://127.0.0.1@evil.example.com"));
+    CHECK(!s3_endpoint_secure(L"ftp://localhost"));
+    CHECK(!s3_endpoint_secure(L"http://127.0.0.1.example.com"));
+}
+
 void test_xml() {
     std::string x = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated>"
                     "<Contents><Key>a/b&amp;c</Key><Size>12</Size><ETag>&quot;abc&quot;</ETag></Contents>"
@@ -446,6 +461,7 @@ void test_encrypted() {
 void run_s3_tests() {
     test_sigv4();
     test_xml();
+    test_endpoint_policy();
     test_raw();
     test_encrypted();
 }

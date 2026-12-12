@@ -321,11 +321,14 @@ static void test_ipc_and_config() {
 
     // a request and its reply over the pipe (this test run's own settings namespace)
     syncipc::Server srv;
-    srv.start([](const syncipc::Msg& q) {
+    CHECK(srv.start([](const syncipc::Msg& q) {
         syncipc::Msg r = syncipc::ok();
         r.push_back({ "echo", syncipc::get(q, "x") });
         return r;
-    });
+    }));
+    // (the name taken: a second server knows at once)
+    syncipc::Server second;
+    CHECK(!second.start([](const syncipc::Msg&) { return syncipc::ok(); }));
     syncipc::Msg reply;
     bool ok = false;
     for (int i = 0; i < 50 && !ok; ++i) {
@@ -333,7 +336,14 @@ static void test_ipc_and_config() {
         if (!ok) Sleep(50);
     }
     CHECK(ok && syncipc::get(reply, "ok") == "1" && syncipc::get(reply, "echo").size() == 100000);
+    // a client connected that never sends: stop() isn't held up by it
+    HANDLE silent = CreateFileW(syncipc::pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(silent != INVALID_HANDLE_VALUE);
+    Sleep(100);
+    ULONGLONG t0 = GetTickCount64();
     srv.stop();
+    CHECK(GetTickCount64() - t0 < 3000);
+    if (silent != INVALID_HANDLE_VALUE) CloseHandle(silent);
     CHECK(!syncipc::call(syncipc::request("ping"), reply, 300));
 }
 

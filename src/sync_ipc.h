@@ -4,6 +4,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -33,20 +34,27 @@ std::wstring agent_mutex_name();
 bool call(const Msg& req, Msg& reply, DWORD timeoutMs = 10000);
 bool agent_running();
 
-// server: a thread accepting connections; handler runs on a worker thread per connection
+// server: a thread accepting connections; handler runs on a worker thread per connection.
+// start() is false when the pipe's name is taken (another agent, another account).
 class Server {
 public:
     ~Server() { stop(); }
     bool start(std::function<Msg(const Msg&)> handler);
     void stop();
 private:
-    void loop();
+    void loop(HANDLE first);
     std::function<Msg(const Msg&)> m_handler;
     std::thread m_thread;
     HANDLE m_stop = nullptr;
+    SECURITY_ATTRIBUTES m_sa{ sizeof(SECURITY_ATTRIBUTES), nullptr, FALSE };
+    struct Conn {
+        std::mutex mu;                  // (guards pipe: stop() cancels while the worker closes)
+        HANDLE pipe = nullptr;
+        std::atomic<bool> done{ false };
+    };
     struct Worker {
         std::thread th;
-        std::shared_ptr<std::atomic<bool>> done;
+        std::shared_ptr<Conn> conn;
     };
     std::list<Worker> m_workers;
 };

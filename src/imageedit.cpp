@@ -68,7 +68,9 @@ struct Editor {
     // the objects; the states before each change
     std::vector<Shape> shapes;
     std::vector<std::vector<Shape>> undo, redo;
-    bool nudging = false;           // (arrow keys moving the selection: one undo step for them all)
+    // a run of key presses changing the selection, one undo step for them all: arrow keys
+    // moving it, or + / - renumbering a badge (another kind of change: a step of its own)
+    enum class Run { None, Nudge, Step } run = Run::None;
     int sel = -1;
     // what new objects get (choosing one changes the selected object too)
     Tool tool = Tool::Rect;
@@ -469,7 +471,7 @@ void push_undo(Editor& e, std::vector<Shape> state) {
     e.undo.push_back(std::move(state));
     if (e.undo.size() > 300) e.undo.erase(e.undo.begin());
     e.redo.clear();
-    e.nudging = false;
+    e.run = Editor::Run::None;
     set_dirty(e, true);
     invalidate_bar(e);
 }
@@ -487,7 +489,7 @@ void select(Editor& e, int i) {
             e.width = s.width;
         }
     }
-    e.nudging = false;
+    e.run = Editor::Run::None;
     invalidate_canvas(e);
     invalidate_bar(e);
 }
@@ -501,7 +503,7 @@ void undo_redo(Editor& e, bool undo) {
     e.shapes = std::move(from.back());
     from.pop_back();
     e.sel = -1;
-    e.nudging = false;
+    e.run = Editor::Run::None;
     set_dirty(e, true);
     invalidate_canvas(e);
     invalidate_bar(e);
@@ -573,7 +575,7 @@ bool step_badge(Editor& e, int by) {
     if (e.sel < 0 || e.edit || e.shapes[e.sel].kind != ShapeKind::Badge) return false;
     Shape& s = e.shapes[e.sel];
     if (s.number + by < 0) return true;
-    if (!e.nudging) { checkpoint(e); e.nudging = true; }       // (a run of presses: one undo step)
+    if (e.run != Editor::Run::Step) { checkpoint(e); e.run = Editor::Run::Step; }      // (a run of presses: one undo step)
     s.number += by;
     shape_badge_fit(s);
     invalidate_canvas(e);
@@ -818,11 +820,9 @@ void make_view(Editor& e, int dw, int dh) {
 bool enabled(const Editor& e, int b) {
     switch (b) {
         case B_FILL:
-            if (e.sel >= 0) {
-                ShapeKind kind = e.shapes[e.sel].kind;
-                return can_fill(kind) || kind == ShapeKind::Text;
-            }
-            return e.tool != Tool::Arrow && e.tool != Tool::Freehand && e.tool != Tool::Badge;
+            // (rectangles and ellipses: text is drawn in its colour, with nothing behind it)
+            if (e.sel >= 0) return can_fill(e.shapes[e.sel].kind);
+            return e.tool == Tool::Select || e.tool == Tool::Rect || e.tool == Tool::Ellipse;
         case B_UNDO: return !e.undo.empty();
         case B_REDO: return !e.redo.empty();
         case B_DELETE: return e.sel >= 0 && !e.edit;
@@ -1238,6 +1238,10 @@ void set_cursor(Editor& e) {
         else if (e.drag == Editor::Drag::Move) cur = IDC_SIZEALL;
         else if (e.tool == Tool::Select) cur = shapes_hit(e.shapes, X, Y, tol) >= 0 ? IDC_SIZEALL : IDC_ARROW;
         else if (e.tool == Tool::Text) cur = IDC_IBEAM;
+        else if (e.tool == Tool::Badge) {           // (over a badge: a drag moves it)
+            int hit = shapes_hit(e.shapes, X, Y, tol);
+            cur = hit >= 0 && e.shapes[hit].kind == ShapeKind::Badge ? IDC_SIZEALL : IDC_CROSS;
+        }
         else cur = IDC_CROSS;
     }
     SetCursor(LoadCursorW(nullptr, cur));
@@ -1319,8 +1323,6 @@ bool key(Editor& e, UINT vk) {
         case 'P': set_tool(e, Tool::Freehand); return true;
         case 'T': set_tool(e, Tool::Text); return true;
         case 'N': set_tool(e, Tool::Badge); return true;
-        case VK_ADD: case VK_OEM_PLUS: step_badge(e, 1); return true;
-        case VK_SUBTRACT: case VK_OEM_MINUS: step_badge(e, -1); return true;
         case 'F': if (enabled(e, B_FILL)) set_fill(e, !e.fill); return true;
         case VK_RETURN:
             if (e.sel >= 0 && e.shapes[e.sel].kind == ShapeKind::Text) begin_text(e, e.sel, 0, 0);
@@ -1328,7 +1330,7 @@ bool key(Editor& e, UINT vk) {
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN: {
             if (e.sel < 0 || e.drag != Editor::Drag::None) return true;
             double step = (shift ? 10 : 1) / std::min(1.0, e.k);      // (screen pixels)
-            if (!e.nudging) { checkpoint(e); e.nudging = true; }
+            if (e.run != Editor::Run::Nudge) { checkpoint(e); e.run = Editor::Run::Nudge; }
             shape_move(e.shapes[e.sel], vk == VK_LEFT ? -step : vk == VK_RIGHT ? step : 0,
                        vk == VK_UP ? -step : vk == VK_DOWN ? step : 0);
             invalidate_canvas(e);
@@ -1460,6 +1462,10 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_KEYDOWN:
             if (key(e, (UINT)wp)) return 0;
+            break;
+        case WM_CHAR:
+            // + / -: by the character typed, whatever key gives it (Czech: "+" is the 1 key's)
+            if (wp == L'+' || wp == L'-') { step_badge(e, wp == L'+' ? 1 : -1); return 0; }
             break;
         case WM_COMMAND:
             if ((HWND)lp == e.edit && e.edit && HIWORD(wp) == EN_CHANGE) fit_text_box(e);

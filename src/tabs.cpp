@@ -712,11 +712,7 @@ static bool tab_has_close(int i) {
 static void fit_tab_widths(std::vector<int>& widths, int available) {
     if (widths.empty()) return;
     int total = std::accumulate(widths.begin(), widths.end(), 0);
-    if (total <= available) {
-        int extra = available - total, count = (int)widths.size();
-        for (int i = 0; i < count; ++i) widths[i] += extra / count + (i < extra % count);
-        return;
-    }
+    if (total <= available) return;         // (room for all: each as wide as its name needs)
 
     // Shrink the widest tabs first, leaving room for short names that already fit.
     auto used = [&](int cap) {
@@ -752,7 +748,9 @@ static void layout_tabs(int stripW, std::vector<TabUI>& out, RECT* plus) {
         const auto& name = s_tabs[i].shown().name;
         int tw = hdc ? text_width(hdc, name.c_str(), (int)name.size()) : 0;
         int w = S(12) + S(16) + S(10) + tw + S(8);
-        widths.push_back(max(S(72), w));
+        // (240 px at most, the close button included; a longer name ends in "...")
+        int cap = S(240) - (i == g_activeTab ? closeSpace : 0);
+        widths.push_back(max(min((int)S(72), cap), min(w, cap)));
     }
     if (hdc) { SelectObject(hdc, of); ReleaseDC(s_strip, hdc); }
     fit_tab_widths(widths, avail - closeSpace);

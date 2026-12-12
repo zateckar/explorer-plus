@@ -61,6 +61,25 @@ bool parse_list_objects(const std::string& x, std::vector<S3Object>& out, bool& 
     return true;
 }
 
+bool s3_endpoint_secure(const std::wstring& endpoint) {
+    if (endpoint.empty()) return true;                  // (Amazon's, https)
+    size_t s = endpoint.find(L"://");
+    if (s == std::wstring::npos) return true;           // (no scheme: https)
+    std::wstring scheme = endpoint.substr(0, s);
+    if (lstrcmpiW(scheme.c_str(), L"https") == 0) return true;
+    if (lstrcmpiW(scheme.c_str(), L"http") != 0) return false;
+    // http: the host a loopback one
+    std::wstring host = endpoint.substr(s + 3);
+    host = host.substr(0, host.find_first_of(L"/?#"));
+    if (size_t at = host.rfind(L'@'); at != std::wstring::npos) host.erase(0, at + 1);
+    if (!host.empty() && host[0] == L'[') host = host.substr(0, host.find(L']') + 1);
+    else host = host.substr(0, host.find(L':'));
+    for (auto& c : host) c = (wchar_t)towlower(c);
+    if (host == L"localhost" || host == L"[::1]") return true;
+    // 127.x.y.z (digits only: not 127.0.0.1.example.com)
+    return host.rfind(L"127.", 0) == 0 && host.find_first_not_of(L"0123456789.") == std::wstring::npos;
+}
+
 namespace {
 
 std::string unquote(std::string e) {
@@ -97,6 +116,10 @@ public:
     }
 
     Result connect(Progress& p) override {
+        // (the requests are signed, not secret, but what is read and written would go in the
+        // clear: plain http for a server on this PC only - tests, a local MinIO)
+        if (!s3_endpoint_secure(m_o.endpoint))
+            return Result::fail(Status::Fatal, L"The endpoint must start with https:// (plain http:// only for localhost).");
         std::vector<S3Object> v;
         return list_raw(m_o.prefix, v, p, 1);
     }
@@ -300,6 +323,8 @@ void register_s3_backend() {
     t.validate = [](const BackendConfig& c) -> std::wstring {
         if (config_get(c, L"bucket").empty()) return L"Enter the bucket's name.";
         if (config_get(c, L"accessKey").empty() || config_get(c, L"secretKey").empty()) return L"Enter the access key and its secret.";
+        if (!s3_endpoint_secure(config_get(c, L"endpoint")))
+            return L"The endpoint must start with https:// (plain http:// only for a server on this PC: localhost).";
         return {};
     };
     t.create = [](const BackendConfig& c) -> std::unique_ptr<Backend> {

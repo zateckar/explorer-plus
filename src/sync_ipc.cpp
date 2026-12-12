@@ -1,6 +1,7 @@
 #include "sync_ipc.h"
 #include "credstore.h"
 #include <sddl.h>
+#include <algorithm>
 #include <atomic>
 
 namespace syncipc {
@@ -135,8 +136,14 @@ static bool recv_msg(HANDLE h, Msg& m) {
     if (!read_all(h, hdr, 4)) return false;
     uint32_t len = hdr[0] | (hdr[1] << 8) | (hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
     if (len > (16u << 20)) return false;
-    std::string body(len, '\0');
-    if (len && !read_all(h, body.data(), len)) return false;
+    // (grown as the bytes come: a header claiming 16 MB costs nothing until they are sent)
+    std::string body;
+    while (body.size() < len) {
+        size_t have = body.size();
+        DWORD n = (DWORD)std::min<size_t>(len - have, 64 * 1024);
+        body.resize(have + n);
+        if (!read_all(h, body.data() + have, n)) return false;
+    }
     return decode(body, m);
 }
 
@@ -177,10 +184,33 @@ bool agent_running() {
 }
 
 // ------------------------------------------------------------------ server
+static HANDLE new_instance(SECURITY_ATTRIBUTES* sa, bool first) {
+    return CreateNamedPipeW(pipe_name().c_str(),
+                            PIPE_ACCESS_DUPLEX | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            PIPE_UNLIMITED_INSTANCES, 64 * 1024, 64 * 1024, 0, sa);
+}
+
+// (more at once is a client gone wild: the rest wait, as a busy pipe)
+static constexpr size_t kMaxWorkers = 64;
+
 bool Server::start(std::function<Msg(const Msg&)> handler) {
+    // the current user only, no network clients
+    std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(user_sid()) + L")";
+    // no descriptor (the user's SID couldn't be read): no pipe, rather than the default
+    // one, which lets every local account read it
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &m_sa.lpSecurityDescriptor, nullptr))
+        return false;
+    // the first instance made here, not on the thread: a name that is taken is known now
+    HANDLE first = new_instance(&m_sa, true);
+    if (first == INVALID_HANDLE_VALUE) {
+        LocalFree(m_sa.lpSecurityDescriptor);
+        m_sa.lpSecurityDescriptor = nullptr;
+        return false;
+    }
     m_handler = std::move(handler);
     m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    m_thread = std::thread([this] { loop(); });
+    m_thread = std::thread([this, first] { loop(first); });
     return true;
 }
 
@@ -191,51 +221,71 @@ void Server::stop() {
     HANDLE h = CreateFileW(pipe_name().c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     if (m_thread.joinable()) m_thread.join();
+    // a client connected but silent would hold its worker in ReadFile for good: cancelled,
+    // again and again (a cancel landing just before the read is lost)
+    for (;;) {
+        bool busy = false;
+        for (auto& w : m_workers) {
+            if (w.conn->done) continue;
+            busy = true;
+            std::lock_guard lk(w.conn->mu);
+            if (w.conn->pipe) CancelIoEx(w.conn->pipe, nullptr);
+        }
+        if (!busy) break;
+        Sleep(20);
+    }
     for (auto& w : m_workers) if (w.th.joinable()) w.th.join();
     m_workers.clear();
     CloseHandle(m_stop);
     m_stop = nullptr;
+    LocalFree(m_sa.lpSecurityDescriptor);
+    m_sa.lpSecurityDescriptor = nullptr;
 }
 
-void Server::loop() {
-    // the current user only, no network clients
-    std::wstring sddl = L"D:P(A;;GA;;;" + std::wstring(user_sid()) + L")";
-    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, FALSE };
-    // no descriptor (the user's SID couldn't be read): no pipe, rather than the default
-    // one, which lets every local account read it
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sa.lpSecurityDescriptor, nullptr))
-        return;
-    bool first = true;
-    while (WaitForSingleObject(m_stop, 0) != WAIT_OBJECT_0) {
-        HANDLE p = CreateNamedPipeW(pipe_name().c_str(),
-                                    PIPE_ACCESS_DUPLEX | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
-                                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                                    PIPE_UNLIMITED_INSTANCES, 64 * 1024, 64 * 1024, 0, &sa);
-        if (p == INVALID_HANDLE_VALUE) { Sleep(200); continue; }
-        first = false;
-        BOOL connected = ConnectNamedPipe(p, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
-        if (WaitForSingleObject(m_stop, 0) == WAIT_OBJECT_0) { CloseHandle(p); break; }
-        if (!connected) { CloseHandle(p); continue; }
+void Server::loop(HANDLE p) {
+    auto reap = [this] {
         // finished workers are joined as new ones start (a long "watch" mustn't hold up the rest)
         for (auto it = m_workers.begin(); it != m_workers.end();) {
-            if (*it->done) { it->th.join(); it = m_workers.erase(it); }
+            if (it->conn->done) { it->th.join(); it = m_workers.erase(it); }
             else ++it;
         }
-        auto done = std::make_shared<std::atomic<bool>>(false);
-        m_workers.push_back({ std::thread([this, p, done] {
+    };
+    while (WaitForSingleObject(m_stop, 0) != WAIT_OBJECT_0) {
+        if (p == INVALID_HANDLE_VALUE) {
+            reap();
+            if (m_workers.size() >= kMaxWorkers) { WaitForSingleObject(m_stop, 50); continue; }
+            p = new_instance(&m_sa, false);
+            if (p == INVALID_HANDLE_VALUE) { WaitForSingleObject(m_stop, 200); continue; }
+        }
+        BOOL connected = ConnectNamedPipe(p, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+        if (WaitForSingleObject(m_stop, 0) == WAIT_OBJECT_0) break;
+        if (!connected) { CloseHandle(p); p = INVALID_HANDLE_VALUE; continue; }
+        reap();
+        // the next instance before this one is handed over: the name never lapses for
+        // another account to take
+        HANDLE next = m_workers.size() + 1 < kMaxWorkers ? new_instance(&m_sa, false) : INVALID_HANDLE_VALUE;
+        auto conn = std::make_shared<Conn>();
+        conn->pipe = p;
+        p = next;
+        m_workers.push_back({ std::thread([this, conn] {
+                                  HANDLE h = conn->pipe;
                                   Msg req, reply;
-                                  if (recv_msg(p, req)) {
+                                  if (recv_msg(h, req)) {
                                       reply = m_handler(req);
-                                      send_msg(p, reply);
-                                      FlushFileBuffers(p);
+                                      send_msg(h, reply);
+                                      FlushFileBuffers(h);
                                   }
-                                  DisconnectNamedPipe(p);
-                                  CloseHandle(p);
-                                  *done = true;
+                                  DisconnectNamedPipe(h);
+                                  {
+                                      std::lock_guard lk(conn->mu);
+                                      CloseHandle(h);
+                                      conn->pipe = nullptr;
+                                  }
+                                  conn->done = true;
                               }),
-                              done });
+                              conn });
     }
-    LocalFree(sa.lpSecurityDescriptor);
+    if (p != INVALID_HANDLE_VALUE) CloseHandle(p);
 }
 
 } // namespace syncipc

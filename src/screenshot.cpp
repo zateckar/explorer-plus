@@ -5,6 +5,8 @@
 #include "theme.h"
 #include <windowsx.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -22,6 +24,15 @@ const wchar_t kAgentClass[] = L"ExplorerPlusScreenshotAgent";
 // screenshot now (Alt+Q pressed: replies 1)
 UINT msg_release() { static UINT m = RegisterWindowMessageW(L"ExplorerPlus.Screenshot.Release"); return m; }
 UINT msg_take() { static UINT m = RegisterWindowMessageW(L"ExplorerPlus.Screenshot.Take"); return m; }
+// Explorer Plus to the agent: do you hold Alt+Q? (replies 1: yes)
+UINT msg_holds() { static UINT m = RegisterWindowMessageW(L"ExplorerPlus.Screenshot.Holds"); return m; }
+
+// Explorer Plus's windows for Alt+Q (one per process)
+std::vector<HWND> app_windows() {
+    std::vector<HWND> v;
+    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));) v.push_back(w);
+    return v;
+}
 
 // the region picker: the screen as it was, dimmed, the region chosen bright
 struct Picker {
@@ -315,7 +326,12 @@ void hotkey_taken_elsewhere(HWND self) {
     if (settings_pref(L"screenshotHotkeyTaken", 0)) return;
     for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));)
         if (w != self) return;                  // (one of ours: it's taken over when that one ends)
-    if (FindWindowExW(HWND_MESSAGE, nullptr, kAgentClass, nullptr)) return;     // (the sync agent's)
+    // (the sync agent has it; an agent that couldn't get it either: another program has it)
+    if (HWND agent = FindWindowExW(HWND_MESSAGE, nullptr, kAgentClass, nullptr)) {
+        DWORD_PTR holds = 0;
+        if (SendMessageTimeoutW(agent, msg_holds(), 0, 0, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 1000, &holds) && holds == 1)
+            return;
+    }
     HWND owner = g_main;
     if (!owner || !IsWindowVisible(owner)) return;      // (the file manager's window says it, not the player alone)
     settings_set_pref(L"screenshotHotkeyTaken", 1);
@@ -365,50 +381,100 @@ HWND msg_window() {
 // ------------------------------------------------------------------
 // Alt+Q held by the sync agent: screenshots with Explorer Plus closed
 // ------------------------------------------------------------------
+// (the agent's window answers on the agent's one thread, which also runs its tray icon: what
+// waits for Explorer Plus's windows to answer is done on a thread of its own)
 HWND s_agent = nullptr;
 bool s_agentHotkey = false;
+std::atomic<bool> s_releasing{ false };     // Explorer Plus being asked to let go of Alt+Q
+std::atomic<bool> s_taking{ false };        // a screenshot being handed over
+const UINT WM_AGENT_RELEASED = WM_APP + 1;  // (from the thread: they let go, the agent takes it)
+const UINT kSend = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
 
-// the Explorer Plus windows holding Alt+Q let go of it, then the agent takes it
-bool agent_try_hotkey() {
-    if (s_agentHotkey) return true;
-    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));) {
-        DWORD_PTR r = 0;
-        SendMessageTimeoutW(w, msg_release(), 0, 0, SMTO_ABORTIFHUNG, 1000, &r);
-    }
-    s_agentHotkey = RegisterHotKey(s_agent, kHotkey, MOD_ALT | MOD_NOREPEAT, 'Q') != 0;
-    return s_agentHotkey;
+void agent_register() {
+    if (!s_agentHotkey) s_agentHotkey = RegisterHotKey(s_agent, kHotkey, MOD_ALT | MOD_NOREPEAT, 'Q') != 0;
+    if (s_agentHotkey) KillTimer(s_agent, TIMER_RETRY);
 }
 
-// Alt+Q: a running Explorer Plus takes the screenshot (the editor joins its windows); none
-// running, one is started for it alone
-void agent_take() {
-    for (HWND w = nullptr; (w = FindWindowExW(HWND_MESSAGE, w, kAppClass, nullptr));) {
+// the Explorer Plus windows holding Alt+Q let go of it, then the agent takes it
+void agent_try_hotkey() {
+    if (s_agentHotkey || s_releasing) return;
+    std::vector<HWND> apps = app_windows();
+    if (apps.empty()) { agent_register(); return; }
+    s_releasing = true;
+    HWND agent = s_agent;
+    auto release = [apps, agent] {
+        for (HWND w : apps) {
+            DWORD_PTR r = 0;
+            SendMessageTimeoutW(w, msg_release(), 0, 0, kSend, 1000, &r);
+        }
+        if (!PostMessageW(agent, WM_AGENT_RELEASED, 0, 0)) s_releasing = false;
+    };
+    try {
+        std::thread(release).detach();
+    } catch (...) {
+        s_releasing = false;                    // (no thread: the retry timer asks again)
+    }
+}
+
+// a `--screenshot` process started for the last Alt+Q, while it is still starting (its picker
+// not up yet): another Alt+Q doesn't start a second one
+HANDLE s_started = nullptr;
+ULONGLONG s_startedAt = 0;
+
+// (on its thread) a running Explorer Plus takes the screenshot (the editor joins its windows);
+// none running, one is started for it alone
+void take_now(std::vector<HWND> apps) {
+    for (HWND w : apps) {
         DWORD pid = 0;
         GetWindowThreadProcessId(w, &pid);
         AllowSetForegroundWindow(pid);          // (the picker comes forward: Esc and Enter go to it)
         DWORD_PTR r = 0;
-        if (SendMessageTimeoutW(w, msg_take(), 0, 0, SMTO_ABORTIFHUNG, 2000, &r) && r == 1) return;
+        if (SendMessageTimeoutW(w, msg_take(), 0, 0, kSend, 2000, &r) && r == 1) return;
     }
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    if (s_started) {
+        bool starting = WaitForSingleObject(s_started, 0) == WAIT_TIMEOUT && GetTickCount64() - s_startedAt < 5000;
+        if (starting) return;
+        CloseHandle(s_started);
+        s_started = nullptr;
+    }
+    wchar_t exe[MAX_PATH * 2];
+    DWORD n = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
+    if (!n || n >= ARRAYSIZE(exe)) return;
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --screenshot";
     STARTUPINFOW si{ sizeof(si) };
     PROCESS_INFORMATION pi{};
-    AllowSetForegroundWindow(ASFW_ANY);
     if (CreateProcessW(exe, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);   // (it alone; its picker comes up well after this)
         CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+        s_started = pi.hProcess;
+        s_startedAt = GetTickCount64();
+    }
+}
+
+void agent_take() {
+    if (s_taking.exchange(true)) return;        // (one still being handed over: this Alt+Q is that one)
+    std::vector<HWND> apps = app_windows();
+    try {
+        std::thread([apps] { take_now(apps); s_taking = false; }).detach();
+    } catch (...) {
+        take_now(apps);
+        s_taking = false;
     }
 }
 
 LRESULT CALLBACK agent_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg && msg == msg_take()) { agent_take(); return 1; }       // (as Alt+Q: tests post it)
+    if (msg && msg == msg_holds()) return s_agentHotkey ? 1 : 0;
     switch (msg) {
         case WM_HOTKEY:
             if (wp == kHotkey) agent_take();
             return 0;
+        case WM_AGENT_RELEASED:
+            s_releasing = false;
+            agent_register();
+            return 0;
         case WM_TIMER:
-            if (wp == TIMER_RETRY && agent_try_hotkey()) KillTimer(h, TIMER_RETRY);
+            if (wp == TIMER_RETRY) agent_try_hotkey();
             return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -427,8 +493,10 @@ void screenshot_agent_init(bool hotkey) {
     RegisterClassExW(&wc);
     s_agent = CreateWindowExW(0, kAgentClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
     if (!s_agent || !hotkey) return;
-    // (another program has it, or an Explorer Plus too old to let go: tried again now and then)
-    if (!agent_try_hotkey()) SetTimer(s_agent, TIMER_RETRY, 5000, nullptr);
+    // (another program has it, or an Explorer Plus too old to let go: tried again now and then,
+    // until it's had)
+    SetTimer(s_agent, TIMER_RETRY, 5000, nullptr);
+    agent_try_hotkey();
 }
 
 void screenshot_init() {

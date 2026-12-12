@@ -646,6 +646,9 @@ void refresh(Fly& f, const FlyUpdate& up) {
     if (!up.fill || !up.fill(row, entries)) return;
     UINT hotBtn = f.hotBtn >= 0 ? f.row[f.hotBtn].id : 0;
     UINT hotEntry = f.hotEntry >= 0 ? f.entries[f.hotEntry].id : 0;
+    // (a remembered shell entry has an id of its own until the real menu comes: then the
+    // same text is the same entry)
+    std::wstring hotText = f.hotEntry >= 0 ? f.entries[f.hotEntry].text : std::wstring();
     KillTimer(f.hwnd, kTimerSub);
     f.subPending = -1;
     set_content(f, row, entries);
@@ -664,6 +667,8 @@ void refresh(Fly& f, const FlyUpdate& up) {
             if (f.row[i].id == hotBtn) b = (int)i;
         for (size_t i = 0; i < f.entries.size() && hotEntry && b < 0; ++i)
             if (f.entries[i].id == hotEntry && selectable(f.entries[i])) { e = (int)i; break; }
+        for (size_t i = 0; i < f.entries.size() && !hotText.empty() && b < 0 && e < 0; ++i)
+            if (f.entries[i].text == hotText && selectable(f.entries[i])) { e = (int)i; break; }
     }
     f.hotBtn = f.hotEntry = -2;                      // (set_hot repaints and tells screen readers)
     set_hot(f, b, e);

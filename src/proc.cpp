@@ -1,6 +1,7 @@
 #include "proc.h"
 #include <algorithm>
 #include <cstring>
+#include <cwctype>
 #include <thread>
 
 namespace proc {
@@ -19,10 +20,28 @@ std::wstring quote_arg(const std::wstring& a) {
     return s;
 }
 
+// PATH's absolute folders only: not SearchPath's order, which looks in the app's folder and
+// the current one first (a git.exe dropped into the folder being browsed would run)
 std::wstring find_on_path(const std::wstring& exe) {
-    wchar_t buf[MAX_PATH];
-    DWORD n = SearchPathW(nullptr, exe.c_str(), nullptr, MAX_PATH, buf, nullptr);
-    return n && n < MAX_PATH ? std::wstring(buf, n) : std::wstring();
+    DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0);
+    if (!n) return {};
+    std::wstring path(n, L'\0');
+    path.resize(GetEnvironmentVariableW(L"PATH", path.data(), n));
+    for (size_t i = 0; i <= path.size();) {
+        size_t e = path.find(L';', i);
+        if (e == std::wstring::npos) e = path.size();
+        std::wstring dir = path.substr(i, e - i);
+        i = e + 1;
+        if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
+        bool absolute = (dir.size() >= 3 && iswalpha(dir[0]) && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/')) ||
+                        (dir.size() >= 2 && dir[0] == L'\\' && dir[1] == L'\\');
+        if (!absolute) continue;
+        if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+        std::wstring full = dir + exe;
+        DWORD a = GetFileAttributesW(full.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return full;
+    }
+    return {};
 }
 
 static std::vector<wchar_t> env_block(const Env& extra) {
@@ -39,9 +58,13 @@ static std::vector<wchar_t> env_block(const Env& extra) {
     }
     std::sort(vars.begin(), vars.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
     std::vector<wchar_t> block;
+    size_t total = 1;
+    for (auto& v : vars) total += v.size() + 1;
+    block.reserve(total);                                  // (no regrowth: no unwiped old buffers)
     for (auto& v : vars) { block.insert(block.end(), v.begin(), v.end()); block.push_back(0); }
     block.push_back(0);
-    // the variables may hold secrets (a PAT): the caller's copy is wiped by its owner
+    // the variables may hold secrets (a PAT): these copies wiped here, the block by the caller
+    for (auto& v : vars) SecureZeroMemory(v.data(), v.size() * sizeof(wchar_t));
     return block;
 }
 
@@ -77,26 +100,36 @@ static bool spawn(const std::wstring& exe, const std::vector<std::wstring>& args
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
     std::vector<uint8_t> attrBuf(attrSize);
     auto* attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attrBuf.data();
-    bool listed = attrSize && InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+    bool inited = attrSize && InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize);
+    bool listed = inited &&
                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
-    if (listed) si.lpAttributeList = attrs;
-    std::vector<wchar_t> env = env_block(o.env);
-    PROCESS_INFORMATION pi{};
+    // (no list: the child would inherit every inheritable handle, other children's pipes too,
+    // and a job that can't be made couldn't end its grandchildren: no start rather than that)
     c.job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(c.job, JobObjectExtendedLimitInformation, &li, sizeof(li));
-    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED |
-                                 (listed ? EXTENDED_STARTUPINFO_PRESENT : 0),
-                             env.data(), o.cwd.empty() ? nullptr : o.cwd.c_str(), &si.StartupInfo, &pi);
-    if (listed) DeleteProcThreadAttributeList(attrs);
-    SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
+    bool jobbed = c.job && SetInformationJobObject(c.job, JobObjectExtendedLimitInformation, &li, sizeof(li));
+    BOOL ok = FALSE;
+    PROCESS_INFORMATION pi{};
+    if (listed && jobbed) {
+        si.lpAttributeList = attrs;
+        std::vector<wchar_t> env = env_block(o.env);
+        ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                            env.data(), o.cwd.empty() ? nullptr : o.cwd.c_str(), &si.StartupInfo, &pi);
+        SecureZeroMemory(env.data(), env.size() * sizeof(wchar_t));
+    }
+    if (inited) DeleteProcThreadAttributeList(attrs);
     CloseHandle(inR);
     CloseHandle(outW);
     CloseHandle(errW);
     if (!ok) return false;
-    AssignProcessToJobObject(c.job, pi.hProcess);
+    if (!AssignProcessToJobObject(c.job, pi.hProcess)) {
+        TerminateProcess(pi.hProcess, 1);                  // (still suspended: nothing ran)
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return false;
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     c.proc = pi.hProcess;

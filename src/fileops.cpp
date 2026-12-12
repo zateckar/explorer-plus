@@ -30,14 +30,13 @@ struct WatchHold {
 // A window closed meanwhile leaves the process running until the last one ends.
 
 static std::atomic<int> s_running{ 0 };
-static DWORD s_uiThread = 0;
+// (the window's: the process's first thread, which makes this at start-up - not a thread an
+// operation happens to begin on)
+static const DWORD s_uiThread = GetCurrentThreadId();
 
 bool fileops_running() { return s_running > 0; }
 
-void fileops_op_begin() {
-    s_uiThread = GetCurrentThreadId();
-    ++s_running;
-}
+void fileops_op_begin() { ++s_running; }
 
 void fileops_op_end() {
     // the last one: a process whose window closed meanwhile may end now
@@ -223,14 +222,19 @@ void fileops_paste_into(PCIDLIST_ABSOLUTE target) {
     detailspane_release_files();        // a moved file may be the one previewed
     HWND owner = g_main;
     DWORD seq = GetClipboardSequenceNumber();
+    watcher_hold_begin(false);          // (the files coming in: one refresh when it's done)
     run_detached([owner, folder, seq] {
         com_ptr<IDataObject> pdo;
-        if (FAILED(OleGetClipboard(pdo.put())) || !pdo) { CoTaskMemFree(folder); return; }
+        if (FAILED(OleGetClipboard(pdo.put())) || !pdo) {
+            on_ui([folder] { watcher_hold_end(); CoTaskMemFree(folder); });
+            return;
+        }
         bool move = clipboard_prefers_move(pdo.get());
         bool dropped = drop_into_folder(owner, folder, pdo.get(), move ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
         if (!dropped) MessageBeep(MB_ICONASTERISK);
         bool consumed = dropped && move && !cut_files_still_there(pdo.get());
         on_ui([folder, seq, consumed] {
+            watcher_hold_end();
             // a cut is consumed by the paste (unless something else was put on the clipboard meanwhile)
             if (consumed && GetClipboardSequenceNumber() == seq) {
                 OleSetClipboard(nullptr);

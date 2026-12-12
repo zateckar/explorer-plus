@@ -19,6 +19,7 @@ struct TextFile {
     bool lossy = false;             // written back as read, some bytes would differ (an odd byte at the
                                     // end of UTF-16, bytes the ANSI code page has no character for)
     bool mixedEol = false;          // more than one kind of line ending (saving makes them all `eol`)
+    bool bom = true;                // UTF-16 with its BOM (false: found by its zero bytes, saved without)
 };
 // the bytes of a file: the BOM, else UTF-16 by its zero bytes, else UTF-8 where it is valid,
 // else the ANSI code page (a UTF-8 BOM before bytes that aren't UTF-8: ANSI, the BOM included,
@@ -26,7 +27,8 @@ struct TextFile {
 TextFile text_decode(const std::string& bytes);
 // the text (any of CR, LF, CRLF ending its lines) as a file's bytes; `lossy`: the encoding
 // (ANSI) can't hold some of its characters. Empty for a non-empty text: the conversion failed.
-std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding eol, bool* lossy = nullptr);
+// `bom` false: UTF-16 without one (as such a file was read).
+std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding eol, bool* lossy = nullptr, bool bom = true);
 
 // a new file with the bytes (in parts, as they are held), on the disk before it returns, so that
 // a crash or a power cut after a move never leaves an empty file in its place. `exclusive`:
@@ -35,7 +37,8 @@ enum class Wrote { Ok, Failed, NotCreated };
 Wrote write_new(const std::wstring& path, std::string_view data, std::string_view more = {}, bool exclusive = false);
 // the bytes in place of a file: written beside it (under a name of its own, never over another
 // file), then put in its place. A failed write leaves the old one; the file keeps its attributes
-// and permissions. Only a folder that takes no new files has it written over in place.
+// and permissions. A folder that takes no new files, and a link (symbolic or hard: what it points
+// to gets the text), have it written over in place. False: GetLastError says why.
 bool text_file_write(const std::wstring& path, const std::string& data);
 
 // the tabs the Notepad had, with what wasn't saved (kept in its own folder)
@@ -51,6 +54,8 @@ struct NoteTabState {
     unsigned long long fileTime = 0;     // its file's last write time when read or saved
     std::wstring syntax;            // its colours' language when chosen (syntax.h's key); empty: by its name
     int zoom = 100;                 // percent (each tab its own; a session from before: the window's)
+    // its file as read (TextFile's): saving still asks, and still writes no BOM, after a restart
+    bool lossy = false, mixedEol = false, bom = true;
 };
 struct NoteSession {
     std::vector<NoteTabState> tabs;

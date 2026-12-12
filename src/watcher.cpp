@@ -239,7 +239,9 @@ void watcher_register_for(PCIDLIST_ABSOLUTE folder) {
         ws().changeMsg,
         ws().parent ? 2 : 1, ent);
     if (root) CoTaskMemFree(root);
-    if (folder && SHGetPathFromIDListW(folder, path)) start_dir_watch(path);
+    // (not while a delete runs: the handle would keep a folder being deleted "delete pending";
+    // opened once it ends, watcher_hold_end)
+    if (!s_hold && folder && SHGetPathFromIDListW(folder, path)) start_dir_watch(path);
 }
 
 // does the change touch the shown folder (its items, or the folder itself)? The
@@ -345,6 +347,12 @@ void watcher_hold_end() {
     if (s_hold > 0) --s_hold;
     if (s_hold) return;
     for_each_pane([] {                       // what was held (the tree's changes go with the first pane)
+        // the directory watches let go of for a delete (or not opened meanwhile): again, in
+        // every pane - not just those the refresh after it lists again
+        WCHAR path[MAX_PATH];
+        if (!ws().dirWatch && ws().regId && ws().folder && !pidl_is_desktop(ws().folder) &&
+            SHGetPathFromIDListW(ws().folder, path))
+            start_dir_watch(path);
         if (ws().listChanged || (g_pane->index == 0 && !s_treeParents.empty())) arm_refresh_timer();
     });
 }

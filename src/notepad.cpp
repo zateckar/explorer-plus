@@ -84,7 +84,9 @@ struct Tab {
     std::wstring cache;                     // the file with its unsaved text, in the notes folder
     bool cacheStale = false;                // changed since that was written
     ULONGLONG fileTime = 0;                 // its file's write time when read or saved
-    std::wstring caveat;                    // what saving changes in the file as read (asked once before it is)
+    // its file as read (TextFile's): what saving would change in it is asked once before it is;
+    // UTF-16 found without a BOM is saved without one
+    bool lossy = false, mixedEol = false, bom = true;
     int pendingTop = -1;                    // (restored: the first line to show, once it is shown)
     CHARRANGE pendingSel{ -1, -1 };         // (restored: the selection, once its text is in)
     bool loading = false;                   // (text or look set here: no change of the user's)
@@ -198,11 +200,17 @@ ULONGLONG write_time(const std::wstring& path) {
 }
 
 // what saving a file as read would change in it (empty: nothing)
-std::wstring caveat_of(const TextFile& f) {
+std::wstring caveat_of(const Tab& t) {
     std::wstring s;
-    if (f.lossy) s += std::wstring(L"Some bytes of this file aren't text in its encoding (") + encoding_name(f.enc) + L"): saving changes them.\n";
-    if (f.mixedEol) s += std::wstring(L"This file mixes line endings: saving makes them all ") + line_ending_name(f.eol) + L".\n";
+    if (t.lossy) s += std::wstring(L"Some bytes of this file aren't text in its encoding (") + encoding_name(t.enc) + L"): saving changes them.\n";
+    if (t.mixedEol) s += std::wstring(L"This file mixes line endings: saving makes them all ") + line_ending_name(t.eol) + L".\n";
     return s;
+}
+
+void take_read_flags(Tab& t, const TextFile& f) {
+    t.lossy = f.lossy;
+    t.mixedEol = f.mixedEol;
+    t.bom = f.bom;
 }
 
 enum class Read { Ok, Failed, TooBig };
@@ -1319,7 +1327,7 @@ bool open_path(Notepad& n, const std::wstring& path) {
     t->path = path;
     t->enc = f.enc;
     t->eol = f.eol;
-    t->caveat = caveat_of(f);
+    take_read_flags(*t, f);
     t->fileTime = write_time(path);
     t->langChosen = false;
     t->lang = lang_for_file(path);
@@ -1425,8 +1433,9 @@ bool save(Notepad& n, Tab& t, bool as) {
                                 L"\n\nSave over it? Its changes would be lost.").c_str(),
                         L"Notepad", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return false;
-        if (!t.caveat.empty() &&
-            MessageBoxW(n.wnd, (t.caveat + L"\nSave anyway?").c_str(), L"Notepad", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        std::wstring caveat = caveat_of(t);
+        if (!caveat.empty() &&
+            MessageBoxW(n.wnd, (caveat + L"\nSave anyway?").c_str(), L"Notepad", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
             return false;
     }
     std::wstring text = doc_text(t, 0, -1);
@@ -1435,13 +1444,15 @@ bool save(Notepad& n, Tab& t, bool as) {
         return false;
     }
     bool lossy = false;
-    std::string bytes = text_encode(text, enc, t.eol, &lossy);
+    bool bom = enc == t.enc ? t.bom : true;     // (another encoding chosen: with its BOM)
+    std::string bytes = text_encode(text, enc, t.eol, &lossy, bom);
     if (lossy) {
         int r = MessageBoxW(n.wnd, L"Some characters can't be saved in ANSI and would be lost.\n\nSave as UTF-8 instead?",
                             L"Notepad", MB_YESNOCANCEL | MB_ICONWARNING);
         if (r == IDCANCEL) return false;
         if (r == IDYES) {
             enc = TextEncoding::Utf8;
+            bom = true;
             bytes = text_encode(text, enc, t.eol);
         }
     }
@@ -1452,14 +1463,34 @@ bool save(Notepad& n, Tab& t, bool as) {
     }
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     bool ok = text_file_write(file, bytes);
+    DWORD err = GetLastError();
     SetCursor(old);
     if (!ok) {
-        MessageBoxW(n.wnd, (L"The file couldn't be saved:\n" + file).c_str(), L"Notepad", MB_OK | MB_ICONWARNING);
+        // (why, and the way out: Save As keeps the text)
+        std::wstring why;
+        DWORD a = GetFileAttributesW(file.c_str());
+        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+            why = L"The file is read-only.";
+        } else if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION || err == ERROR_USER_MAPPED_FILE) {
+            why = L"Another program has the file open.";
+        } else if (err) {
+            wchar_t* msg = nullptr;
+            if (FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, err, 0,
+                               (LPWSTR)&msg, 0, nullptr) && msg) {
+                why = msg;
+                while (!why.empty() && (why.back() == L'\n' || why.back() == L'\r' || why.back() == L' ')) why.pop_back();
+            }
+            if (msg) LocalFree(msg);
+        }
+        MessageBoxW(n.wnd, (L"The file couldn't be saved:\n" + file + (why.empty() ? L"" : L"\n\n" + why) +
+                            L"\n\nUse Save As to save the text under another name.").c_str(),
+                    L"Notepad", MB_OK | MB_ICONWARNING);
         return false;
     }
     t.path = file;
     t.enc = enc;
-    t.caveat.clear();
+    t.bom = bom;
+    t.lossy = t.mixedEol = false;
     t.fileTime = write_time(file);
     if (!t.langChosen && t.lang != lang_for_file(file)) {   // (saved under another name: its language)
         t.lang = lang_for_file(file);
@@ -1489,7 +1520,7 @@ void check_files(Notepad& n) {
         int top = t.pendingTop >= 0 ? t.pendingTop : (int)SendMessageW(t.edit, EM_GETFIRSTVISIBLELINE, 0, 0);
         t.enc = f.enc;
         t.eol = f.eol;
-        t.caveat = caveat_of(f);
+        take_read_flags(t, f);
         t.fileTime = now;
         set_text(n, t, f.text);
         t.pendingSel = cr;
@@ -1537,6 +1568,9 @@ NoteTabState tab_state(Tab& t) {
     st.fileTime = t.fileTime;
     if (t.langChosen) st.syntax = lang_key(t.lang);
     st.zoom = t.zoom;
+    st.lossy = t.lossy;
+    st.mixedEol = t.mixedEol;
+    st.bom = t.bom;
     CHARRANGE cr = t.pendingSel.cpMin >= 0 ? t.pendingSel : selection(t.edit);
     st.selStart = cr.cpMin;
     st.selEnd = cr.cpMax;
@@ -1603,9 +1637,12 @@ Tab* restore_tab(Notepad& n, const NoteTabState& st, TextFile& f, bool kept) {
         t->dirty = true;
         t->cache = st.cache;
         t->fileTime = st.fileTime;
+        t->lossy = st.lossy;                // (its file's, not the kept text's)
+        t->mixedEol = st.mixedEol;
+        t->bom = st.bom;
     } else {
         t->fileTime = st.path.empty() ? 0 : write_time(st.path);
-        t->caveat = caveat_of(f);
+        take_read_flags(*t, f);
     }
     t->pendingSel = { st.selStart, st.selEnd };
     t->pendingTop = st.top;
@@ -1639,6 +1676,9 @@ Tab* defer_tab(Notepad& n, const NoteTabState& st, bool kept) {
     t->lang = t->langChosen ? lang_from_key(st.syntax) : lang_for_file(st.path);
     t->zoom = st.zoom;
     t->fileTime = st.fileTime;
+    t->lossy = st.lossy;
+    t->mixedEol = st.mixedEol;
+    t->bom = st.bom;
     t->dirty = kept;
     if (kept) t->cache = st.cache;
     t->pendingSel = { st.selStart, st.selEnd };
@@ -1694,7 +1734,7 @@ bool load_deferred(Notepad& n, Tab& t) {
     t.eol = f.eol;
     if (!kept) {
         t.fileTime = write_time(t.path);
-        t.caveat = caveat_of(f);
+        take_read_flags(t, f);
     }
     t.pendingSel = sel;
     t.pendingTop = top;
@@ -2371,6 +2411,7 @@ void command(Notepad& n, UINT id) {
     if (id >= CMD_ENC && id < CMD_ENC + (UINT)TextEncoding::Count) {
         if (t && t->enc != (TextEncoding)(id - CMD_ENC)) {
             t->enc = (TextEncoding)(id - CMD_ENC);
+            t->bom = true;                  // (chosen: with its BOM)
             set_dirty(n, *t, true);
             invalidate_status(n);
             keep_soon(n);

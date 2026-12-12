@@ -145,10 +145,12 @@ TextFile text_decode(const std::string& bytes) {
             f.enc = TextEncoding::Utf16Le;
             w = from_utf16(p, n, false);
             f.lossy = n % 2 != 0;
+            f.bom = false;
         } else if (probe >= 4 && zeroEven * 10 >= half * 6 && zeroOdd * 20 <= half) {
             f.enc = TextEncoding::Utf16Be;
             w = from_utf16(p, n, true);
             f.lossy = n % 2 != 0;
+            f.bom = false;
         } else {
             bool utf8 = true;
             w = from_codepage(CP_UTF8, bytes.data(), n, true, &utf8);
@@ -174,7 +176,7 @@ TextFile text_decode(const std::string& bytes) {
     return f;
 }
 
-std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding eol, bool* lossy) {
+std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding eol, bool* lossy, bool bom) {
     if (lossy) *lossy = false;
     const wchar_t* nl = eol == LineEnding::Lf ? L"\n" : eol == LineEnding::Cr ? L"\r" : L"\r\n";
     LineEnds c = count_line_ends(text);
@@ -189,10 +191,12 @@ std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding e
         case TextEncoding::Utf16Le:
         case TextEncoding::Utf16Be: {
             bool be = enc == TextEncoding::Utf16Be;
-            out.assign(2 + t.size() * 2, '\0');
+            out.assign((bom ? 2 : 0) + t.size() * 2, '\0');
             char* o = out.data();
-            *o++ = be ? '\xFE' : '\xFF';
-            *o++ = be ? '\xFF' : '\xFE';
+            if (bom) {
+                *o++ = be ? '\xFE' : '\xFF';
+                *o++ = be ? '\xFF' : '\xFE';
+            }
             if (!be) {
                 memcpy(o, t.data(), t.size() * 2);  // (as wchar_t is held)
                 return out;
@@ -220,10 +224,12 @@ std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding e
         default: {
             if (enc == TextEncoding::Utf8Bom) out = "\xEF\xBB\xBF";
             if (t.empty()) return out;
+            // (a failed conversion: empty, the BOM too - never a file of just the BOM for a text)
             int len = WideCharToMultiByte(CP_UTF8, 0, t.data(), (int)t.size(), nullptr, 0, nullptr, nullptr);
+            if (len <= 0) return {};
             size_t at = out.size();
-            out.resize(at + (len > 0 ? (size_t)len : 0));
-            if (len > 0) WideCharToMultiByte(CP_UTF8, 0, t.data(), (int)t.size(), out.data() + at, len, nullptr, nullptr);
+            out.resize(at + (size_t)len);
+            if (WideCharToMultiByte(CP_UTF8, 0, t.data(), (int)t.size(), out.data() + at, len, nullptr, nullptr) != len) return {};
             return out;
         }
     }
@@ -263,6 +269,9 @@ std::wstring note_session_serialize(const NoteSession& s) {
         }
         if (!t.syntax.empty()) d.set(sec, L"syntax", t.syntax);
         d.set(sec, L"zoom", std::to_wstring(t.zoom));
+        if (t.lossy) d.set(sec, L"lossy", L"1");
+        if (t.mixedEol) d.set(sec, L"mixedEol", L"1");
+        if (!t.bom) d.set(sec, L"bom", L"0");
     }
     return ini_serialize(d);
 }
@@ -307,6 +316,9 @@ NoteSession note_session_parse(const std::wstring& text) {
         t.fileTime = wcstoull(str(sec, L"fileTime").c_str(), nullptr, 16);
         t.syntax = str(sec, L"syntax");
         t.zoom = std::clamp(num(sec, L"zoom", zoom), 10, 500);
+        t.lossy = num(sec, L"lossy", 0) != 0;
+        t.mixedEol = num(sec, L"mixedEol", 0) != 0;
+        t.bom = num(sec, L"bom", 1) != 0;
         // (a tab with neither a file nor kept text has nothing to show)
         if (t.path.empty() && t.cache.empty() && !t.untitled) continue;
         s.tabs.push_back(std::move(t));
@@ -329,7 +341,39 @@ Wrote write_new(const std::wstring& path, std::string_view data, std::string_vie
     return ok ? Wrote::Ok : Wrote::Failed;
 }
 
+namespace {
+
+// the bytes over the file itself (through a link, into what it points to)
+bool write_in_place(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD done = 0;
+    bool ok = (data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &done, nullptr) && done == data.size())) &&
+              SetEndOfFile(h) && FlushFileBuffers(h);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+
+// a link (symbolic, a junction's file, a hard link's name): replaced, it would become a file
+// of its own and what it was linked to not get the text
+bool is_link(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(path.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES) return false;
+    if (a & FILE_ATTRIBUTE_REPARSE_POINT) return true;
+    HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION fi{};
+    bool linked = GetFileInformationByHandle(h, &fi) && fi.nNumberOfLinks > 1;
+    CloseHandle(h);
+    return linked;
+}
+
+} // namespace
+
 bool text_file_write(const std::wstring& path, const std::string& data) {
+    if (is_link(path)) return write_in_place(path, data);
     // beside it: "<name>.<number>.saving~", a name nothing else has (a file of that name already
     // there is someone's: another number)
     static unsigned s_seq = (unsigned)GetTickCount64();
@@ -347,15 +391,13 @@ bool text_file_write(const std::wstring& path, const std::string& data) {
                       ? ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
                                      nullptr, nullptr)
                       : MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
-        if (!ok) DeleteFileW(tmp.c_str());
+        if (!ok) {
+            DWORD err = GetLastError();         // (the caller says why)
+            DeleteFileW(tmp.c_str());
+            SetLastError(err);
+        }
         return ok;
     }
     if (w == Wrote::Failed || GetLastError() != ERROR_ACCESS_DENIED) return false;
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD done = 0;
-    bool ok = (data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &done, nullptr) && done == data.size())) &&
-              SetEndOfFile(h) && FlushFileBuffers(h);
-    CloseHandle(h);
-    return ok;
+    return write_in_place(path, data);
 }

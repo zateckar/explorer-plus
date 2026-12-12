@@ -18,6 +18,7 @@
 #include "notepad.h"
 #include "sync_ui.h"
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -162,11 +163,16 @@ struct DeclineFactory : IClassFactory {
 };
 
 // the property handler of an extension when it is a media one (Media Foundation parsers)
+// (asked on the menu threads and the window's)
 static std::optional<CLSID> media_property_handler(const std::wstring& ext) {
+    static std::mutex mx;
     static std::map<std::wstring, std::optional<CLSID>> cache;
     std::wstring key = ext;
     for (auto& c : key) c = (wchar_t)towlower(c);
-    if (auto it = cache.find(key); it != cache.end()) return it->second;
+    {
+        std::lock_guard<std::mutex> lk(mx);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+    }
     std::optional<CLSID> out;
     WCHAR clsid[64]{}, dll[MAX_PATH]{};
     DWORD cb = sizeof(clsid);
@@ -182,6 +188,7 @@ static std::optional<CLSID> media_property_handler(const std::wstring& ext) {
             if (name.rfind(L"mf", 0) == 0 || name == L"msflacdecoder.dll" || name == L"sbe.dll") out = id;
         }
     }
+    std::lock_guard<std::mutex> lk(mx);
     cache[key] = out;
     return out;
 }
@@ -580,28 +587,38 @@ static bool verb_keeps_files(const std::wstring& verb) {
 // thread's COM object: everything that touches it runs there.
 // ------------------------------------------------------------------
 static const UINT kRunSent = WM_APP + 1, kRunPosted = WM_APP + 2;   // lp: std::function<void()>*
-static HWND s_menuWnd = nullptr;
+
+// A menu thread. One a handler holds up (hung, or a dialog it shows still open) is left to it:
+// the next menus are built on another (a few at most), not queued behind it for good.
+struct MenuThread {
+    HWND wnd = nullptr;
+    std::atomic<ULONGLONG> busySince{ 0 };          // what runs there began then (0: idle)
+    int depth = 0;                                  // (its own thread's: runs within runs)
+};
+static std::vector<MenuThread*> s_menuThreads;      // (the window's thread's; never freed)
+static const ULONGLONG kStuckMs = 5000;
+static const size_t kMaxMenuThreads = 6;
 
 static LRESULT CALLBACK menu_thread_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != kRunSent && msg != kRunPosted) return DefWindowProcW(h, msg, wp, lp);
+    auto* t = (MenuThread*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (t && t->depth++ == 0) t->busySince = GetTickCount64() | 1;
     if (msg == kRunSent) {
         (*(std::function<void()>*)lp)();
-        return 0;
-    }
-    if (msg == kRunPosted) {
+    } else {
         std::unique_ptr<std::function<void()>> fn((std::function<void()>*)lp);
         (*fn)();
-        return 0;
     }
-    return DefWindowProcW(h, msg, wp, lp);
+    if (t && --t->depth == 0) t->busySince = 0;
+    return 0;
 }
 
-// the thread's window (the thread starts on first use); nullptr if it couldn't start
-static HWND menu_thread() {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        HANDLE up = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!up) return;
-        std::thread([up] {
+static MenuThread* start_menu_thread() {
+    HANDLE up = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!up) return nullptr;
+    auto* t = new MenuThread;
+    try {
+        std::thread([up, t] {
             OleInit ole;                 // (the shell's Cut / Copy put a data object on the clipboard from here)
             HWND wnd = nullptr;
             if (ole.ok()) {
@@ -609,10 +626,11 @@ static HWND menu_thread() {
                 wc.lpfnWndProc = menu_thread_proc;
                 wc.hInstance = g_hinst;
                 wc.lpszClassName = L"ExplorerPlusMenuThread";
-                RegisterClassW(&wc);
+                RegisterClassW(&wc);         // (the second thread's: already there)
                 wnd = CreateWindowExW(0, wc.lpszClassName, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hinst, nullptr);
+                if (wnd) SetWindowLongPtrW(wnd, GWLP_USERDATA, (LONG_PTR)t);
             }
-            s_menuWnd = wnd;
+            t->wnd = wnd;
             SetEvent(up);
             if (!wnd) return;
             MSG m;
@@ -621,16 +639,43 @@ static HWND menu_thread() {
                 DispatchMessageW(&m);
             }
         }).detach();
-        WaitForSingleObject(up, INFINITE);
+    } catch (...) {
         CloseHandle(up);
-    });
-    return s_menuWnd;
+        delete t;
+        return nullptr;
+    }
+    WaitForSingleObject(up, INFINITE);
+    CloseHandle(up);
+    if (!t->wnd) { delete t; return nullptr; }      // (its thread has ended)
+    return t;
+}
+
+// a menu thread's window for the next menu: an idle one, else one busy only a moment (it
+// is queued behind that), else a new one (the threads start on first use); nullptr: none
+static HWND menu_thread() {
+    ULONGLONG now = GetTickCount64();
+    HWND busy = nullptr;
+    for (MenuThread* t : s_menuThreads) {
+        ULONGLONG since = t->busySince;
+        if (!since) return t->wnd;
+        if (!busy && now - since < kStuckMs) busy = t->wnd;
+    }
+    if (busy) return busy;
+    if (s_menuThreads.size() < kMaxMenuThreads) {
+        if (MenuThread* t = start_menu_thread()) {
+            if (!s_menuThreads.empty()) perf_event("menu.thread_stuck", -1, (long long)s_menuThreads.size());
+            s_menuThreads.push_back(t);
+            return t->wnd;
+        }
+    }
+    return s_menuThreads.empty() ? nullptr : s_menuThreads.back()->wnd;
 }
 
 // One item menu: built, tracked, invoked and let go of on the menu thread - or, `local`, on
 // the window's (search results: their items belong to the search's own folder object).
 struct MenuJob {
     bool local = false;
+    HWND thread = nullptr;                           // its menu thread's window (not local)
     HWND owner = nullptr;
     PIDLIST_ABSOLUTE folder = nullptr;               // owned
     std::vector<PITEMID_CHILD> items;                // owned
@@ -644,6 +689,10 @@ struct MenuJob {
     com_ptr<IContextMenu2> cm2;
     com_ptr<IContextMenu3> cm3;
     std::unique_ptr<QuietMenu> quiet;
+    // (the menu thread's) the handler in use: building, a message, a command. Let go of
+    // meanwhile (a handler's dialog runs a message loop, which runs what was posted): once done
+    int busy = 0;
+    bool releasePending = false;
     ~MenuJob() {
         if (menu) DestroyMenu(menu);
         for (auto c : items) CoTaskMemFree(c);
@@ -658,19 +707,38 @@ static std::shared_ptr<MenuJob> s_job;
 // on the menu's thread, waited for
 static void run_sent(MenuJob& j, std::function<void()> fn) {
     if (j.local) fn();
-    else SendMessageW(s_menuWnd, kRunSent, 0, (LPARAM)&fn);
+    else SendMessageW(j.thread, kRunSent, 0, (LPARAM)&fn);
 }
 
 // on the menu's thread, in order, the caller going on
 static bool run_posted(MenuJob& j, std::function<void()> fn) {
     if (j.local) { fn(); return true; }
     auto* p = new std::function<void()>(std::move(fn));
-    if (PostMessageW(s_menuWnd, kRunPosted, 0, (LPARAM)p)) return true;
+    if (PostMessageW(j.thread, kRunPosted, 0, (LPARAM)p)) return true;
     delete p;
     return false;
 }
 
+static void release_handler(MenuJob& j) {
+    j.quiet.reset();
+    j.cm3.reset();
+    j.cm2.reset();
+    j.cm.reset();
+}
+
+struct JobBusy {
+    MenuJob& j;
+    explicit JobBusy(MenuJob& job) : j(job) { ++j.busy; }
+    ~JobBusy() {
+        if (--j.busy == 0 && j.releasePending) {
+            j.releasePending = false;
+            release_handler(j);
+        }
+    }
+};
+
 static void build_menu(MenuJob& j, IShellFolder* parentHere = nullptr) {
+    JobBusy busy(j);
     double t0 = perf_now();
     com_ptr<IShellFolder> parent;
     if (parentHere) {
@@ -719,31 +787,72 @@ static void build_menu(MenuJob& j, IShellFolder* parentHere = nullptr) {
 
 static bool menu_built(const MenuJob& j) { return !j.ready || WaitForSingleObject(j.ready, 0) == WAIT_OBJECT_0; }
 
-// waits up to `ms` for the menu, answering messages sent meanwhile (the handlers on the menu
-// thread may send the window some)
-static bool wait_menu(MenuJob& j, DWORD ms) {
-    ULONGLONG end = GetTickCount64() + ms;
-    while (!menu_built(j)) {
-        ULONGLONG now = GetTickCount64();
-        if (now >= end) return false;
-        if (MsgWaitForMultipleObjectsEx(1, &j.ready, (DWORD)(end - now), QS_SENDMESSAGE, 0) == WAIT_OBJECT_0 + 1) {
-            MSG m;
-            PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
-        }
-    }
-    return true;
-}
 static const DWORD kWaitRemembered = 50;   // a menu built this soon shows complete (no entries change)...
 static const DWORD kWaitFirst = 250;       // ... else what the kind of selection had, or the app's entries
-static const DWORD kWaitChosen = 120000;   // an entry chosen before its menu was built
+static const DWORD kWaitChosen = 60000;    // an entry chosen before its menu was built
+
+// waits up to `ms` for the menu, answering messages sent meanwhile (the handlers on the menu
+// thread may send the window some). A long wait: the windows are painted, the window isn't
+// marked "not responding" (Windows does that to one that looks at no message for 5 s), and
+// the pointer says it's working. Nothing else is handled meanwhile (input, timers).
+static bool wait_menu(MenuJob& j, DWORD ms) {
+    ULONGLONG start = GetTickCount64(), end = start + ms;
+    bool busyCursor = false;
+    HCURSOR old = nullptr;
+    bool built = true;
+    while (!menu_built(j)) {
+        ULONGLONG now = GetTickCount64();
+        if (now >= end) { built = false; break; }
+        if (!busyCursor && ms > kWaitFirst && now - start >= 300) {
+            busyCursor = true;
+            old = SetCursor(LoadCursorW(nullptr, IDC_APPSTARTING));
+        }
+        DWORD slice = (DWORD)std::min<ULONGLONG>(end - now, 100);
+        MsgWaitForMultipleObjectsEx(1, &j.ready, slice, QS_SENDMESSAGE | QS_PAINT, 0);
+        MSG m;
+        PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        for (int n = 0; n < 32 && PeekMessageW(&m, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE); ++n) DispatchMessageW(&m);
+    }
+    if (busyCursor) SetCursor(old);
+    return built;
+}
 
 static bool job_active() { return s_job != nullptr; }
+
+// `m` is the item menu or one of its submenus (not the app's own, nor the system menu)
+static bool in_menu(HMENU root, HMENU m, int depth = 0) {
+    if (!root || !m) return false;
+    if (root == m) return true;
+    if (depth > 8) return false;
+    int n = GetMenuItemCount(root);
+    for (int i = 0; i < n && i < 512; ++i)
+        if (HMENU sub = GetSubMenu(root, i); sub && in_menu(sub, m, depth + 1)) return true;
+    return false;
+}
 
 static bool job_menu_msg(UINT msg, WPARAM wp, LPARAM lp, LRESULT* result) {
     MenuJob& j = *s_job;
     if (!menu_built(j) || !j.menu) return false;
+    // only what is about the item menu goes to its handler (each one a call to its thread)
+    switch (msg) {
+        case WM_INITMENUPOPUP: if (!in_menu(j.menu, (HMENU)wp)) return false; break;
+        case WM_MENUCHAR: if (!in_menu(j.menu, (HMENU)lp)) return false; break;
+        case WM_DRAWITEM: {
+            auto* d = (const DRAWITEMSTRUCT*)lp;
+            if (!d || d->CtlType != ODT_MENU || !in_menu(j.menu, (HMENU)d->hwndItem)) return false;
+            break;
+        }
+        case WM_MEASUREITEM: {
+            auto* mi = (const MEASUREITEMSTRUCT*)lp;
+            if (!mi || mi->CtlType != ODT_MENU || mi->itemID < kIdFirst || mi->itemID > kIdLast) return false;
+            break;
+        }
+    }
     bool done = false;
-    run_sent(j, [&] { done = forward_menu_msg(j.cm3.get(), j.cm2.get(), msg, wp, lp, result); });
+    run_sent(j, [&] {
+        JobBusy busy(j);
+        done = forward_menu_msg(j.cm3.get(), j.cm2.get(), msg, wp, lp, result);
+    });
     return done;
 }
 
@@ -751,7 +860,10 @@ static std::wstring job_verb(MenuJob& j, UINT id) {
     for (auto& e : j.entries)
         if (e.id == id && !e.submenu) return e.verb;
     std::wstring verb;                               // (one from a submenu)
-    run_sent(j, [&] { if (j.cm) verb = verb_of(j.cm.get(), id); });
+    run_sent(j, [&] {
+        JobBusy busy(j);
+        if (j.cm) verb = verb_of(j.cm.get(), id);
+    });
     return verb;
 }
 
@@ -761,6 +873,7 @@ static void invoke_job(const std::shared_ptr<MenuJob>& j, UINT id, POINT pt, PCI
     std::shared_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>> dir(folder ? pidl_clone(folder) : nullptr, [](PIDLIST_ABSOLUTE p) { CoTaskMemFree(p); });
     DWORD keys = key_mask();
     run_posted(*j, [j, id, pt, dir, keys, after] {
+        JobBusy busy(*j);
         j->quiet.reset();                            // (a program it starts gets Windows' usual starting cursor)
         if (j->cm) invoke_id(j->owner, j->cm.get(), id, pt, dir.get(), true, keys);
         if (after) post_async(after, nullptr);
@@ -772,7 +885,13 @@ struct JobScope {
     std::shared_ptr<MenuJob> j;
     ~JobScope() {
         if (s_job == j) s_job.reset();
-        run_posted(*j, [j = j] { j->quiet.reset(); j->cm3.reset(); j->cm2.reset(); j->cm.reset(); });
+        bool posted = run_posted(*j, [j = j] {
+            if (j->busy) j->releasePending = true;  // (in use further up this thread: once done)
+            else release_handler(*j);
+        });
+        // (its thread takes no more: the handler's objects aren't let go of here, on a thread
+        // that isn't theirs - left as they are)
+        if (!posted) new std::shared_ptr<MenuJob>(j);
     }
 };
 
@@ -854,7 +973,7 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
     job->flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME;
     bool classic = key_down(VK_SHIFT);               // Shift+right-click: the classic menu, its extended verbs too
     if (classic) job->flags |= CMF_EXTENDED;
-    job->local = !job->ready || search_is_results(folderAbs) || !menu_thread();
+    job->local = !job->ready || search_is_results(folderAbs) || !(job->thread = menu_thread());
     JobScope scope{ job };
     if (job->local) build_menu(*job, parent);
     else if (!run_posted(*job, [job] { build_menu(*job); })) SetEvent(job->ready);
@@ -920,20 +1039,22 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         FlyUpdate later;
         later.ready = job->ready;
         later.fill = [&](std::vector<FlyButton>& r, std::vector<FlyEntry>& l) {
-            if (!job->menu) return false;
-            item_flyout(job->entries, app, icons, r, l);
+            // (no menu after all: the remembered entries go, they would do nothing)
+            item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, icons, r, l);
             return true;
         };
         id = flyout_track(hwnd, pt, row, list, built ? nullptr : &later);
         if (id >= kFlyShell && id < kFlyShell + shown.size()) {
             ShellEntry chosen = shown[id - kFlyShell];
-            wait_menu(*job, kWaitChosen);
-            id = job->menu ? built_id(*job, chosen) : 0;
+            // (not built in time: its thread may still be filling it in - not looked at)
+            id = wait_menu(*job, kWaitChosen) && job->menu ? built_id(*job, chosen) : 0;
+            if (!id) MessageBeep(MB_ICONASTERISK);
         }
     }
     if (classic || id == kFlyMore) {
-        wait_menu(*job, kWaitChosen);
-        id = job->menu ? TrackPopupMenuEx(job->menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr) : 0;
+        bool built = wait_menu(*job, kWaitChosen);
+        id = built && job->menu ? TrackPopupMenuEx(job->menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, hwnd, nullptr) : 0;
+        if (!built) MessageBeep(MB_ICONASTERISK);
     }
     for (HICON ic : icons) DestroyIcon(ic);
     if (menu_built(*job) && job->menu) remember_entries(kind, job->entries);

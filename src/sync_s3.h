@@ -15,6 +15,8 @@ struct S3Options {
     bool pathStyle = false;                   // https://host/bucket/key (MinIO...) instead of https://bucket.host/key
 };
 std::unique_ptr<Backend> make_s3_backend(S3Options o);
+// https, or plain http to this PC only (the data would go in the clear)
+bool s3_endpoint_secure(const std::wstring& endpoint);
 
 // the XML S3 answers with (pure, tested)
 struct S3Object { std::string key, etag; uint64_t size = 0; };

@@ -234,6 +234,15 @@ static void text_files() {
     CHECK(f.enc == TextEncoding::Utf16Le && f.lossy);
     f = text_decode("a\r\nb\nc\r\n");
     CHECK(f.mixedEol && !f.lossy);
+    // UTF-16 found by its zero bytes: written back without a BOM, as it was
+    std::string bare("a\0b\0\r\0\n\0", 8);
+    f = text_decode(bare);
+    CHECK(f.enc == TextEncoding::Utf16Le && !f.bom);
+    CHECK(text_encode(f.text, f.enc, f.eol, nullptr, f.bom) == bare);
+    CHECK(text_decode(std::string("\xFF\xFEh\0", 4)).bom);
+    CHECK(text_encode(L"hi", TextEncoding::Utf16Be, LineEnding::CrLf, nullptr, false) == std::string("\0h\0i", 4));
+    // (the BOM flag is UTF-16's only)
+    CHECK(text_encode(L"é", TextEncoding::Utf8Bom, LineEnding::CrLf, nullptr, false) == "\xEF\xBB\xBF\xC3\xA9");
 }
 
 static void note_sessions() {
@@ -255,6 +264,8 @@ static void note_sessions() {
     b.untitled = 1;
     b.dirty = true;
     b.cache = L"note-1.txt";
+    b.lossy = b.mixedEol = true;
+    b.bom = false;
     s.tabs = { a, b };
     NoteSession r = note_session_parse(note_session_serialize(s));
     CHECK(r.active == 1 && !r.wrap && r.statusBar && !r.lineNumbers && r.whitespace);
@@ -267,6 +278,8 @@ static void note_sessions() {
         CHECK(r.tabs[0].selStart == 3 && r.tabs[0].selEnd == 7 && r.tabs[0].top == 12 && r.tabs[0].fileTime == a.fileTime);
         CHECK(r.tabs[0].syntax == L"json" && r.tabs[1].syntax.empty());
         CHECK(r.tabs[1].untitled == 1 && r.tabs[1].dirty && r.tabs[1].path.empty());
+        CHECK(!r.tabs[0].lossy && !r.tabs[0].mixedEol && r.tabs[0].bom);
+        CHECK(r.tabs[1].lossy && r.tabs[1].mixedEol && !r.tabs[1].bom);
         CHECK_EQ(r.tabs[1].cache, L"note-1.txt");
     }
     // nothing, or nonsense: defaults
@@ -313,7 +326,17 @@ static void text_file_saves() {
     CHECK(get(note) == "edited twice" && get(other) == "someone else's" && count() == 2);
     SetFileAttributesW(other.c_str(), FILE_ATTRIBUTE_NORMAL);
     CHECK(text_file_write(dir + L"\\new.txt", "new") && get(dir + L"\\new.txt") == "new" && count() == 3);
-    for (const wchar_t* f : { L"note.txt", L"note.txt.saving~", L"new.txt" }) DeleteFileW((dir + L"\\" + f).c_str());
+    // a hard link: written in place, both names see the text (replaced, the link would break)
+    std::wstring linked = dir + L"\\linked.txt";
+    if (CreateHardLinkW(linked.c_str(), note.c_str(), nullptr)) {
+        CHECK(text_file_write(linked, "through the link"));
+        CHECK(get(note) == "through the link" && get(linked) == "through the link");
+    }
+    // a read-only file: false, the error said
+    SetFileAttributesW(note.c_str(), FILE_ATTRIBUTE_READONLY);
+    CHECK(!text_file_write(note, "denied") && GetLastError() != 0 && get(note) == "through the link");
+    SetFileAttributesW(note.c_str(), FILE_ATTRIBUTE_NORMAL);
+    for (const wchar_t* f : { L"note.txt", L"note.txt.saving~", L"new.txt", L"linked.txt" }) DeleteFileW((dir + L"\\" + f).c_str());
     RemoveDirectoryW(dir.c_str());
 }
 

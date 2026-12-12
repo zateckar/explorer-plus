@@ -98,14 +98,23 @@ public:
         register_builtin_backends();
         std::string failed;
         if (!crypto::self_test(&failed)) {
-            MessageBoxW(nullptr, (L"The encryption self-test failed (" + w16(failed) + L"). Sync stays off.").c_str(), L"Explorer Plus sync", MB_ICONERROR);
+            // (headless: no one to click it away; a box would keep the process, and its mutex)
+            if (!m_headless)
+                MessageBoxW(nullptr, (L"The encryption self-test failed (" + w16(failed) + L"). Sync stays off.").c_str(), L"Explorer Plus sync", MB_ICONERROR);
             return 3;
         }
         if (!m_headless) theme_init();      // (the tray menu in the system's light or dark)
         create_window();
         screenshot_agent_init(!m_headless);     // (Alt+Q: screenshots with Explorer Plus closed)
         reload();
-        m_server.start([this](const syncipc::Msg& m) { return handle(m); });
+        // (no pipe: its name is taken - by another account, or a stuck agent - and nothing
+        // could reach this one; it bows out rather than syncing unseen)
+        if (!m_server.start([this](const syncipc::Msg& m) { return handle(m); })) {
+            m_stopping = true;
+            stop_all();
+            if (!m_headless) { NOTIFYICONDATAW n = icon_data(); Shell_NotifyIconW(NIM_DELETE, &n); }
+            return 4;
+        }
         MSG msg;
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
