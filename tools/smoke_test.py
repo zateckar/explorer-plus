@@ -280,7 +280,10 @@ before = ini_text()
 rows = customize(tick('Properties', False), 'Cancel')
 check('Customize this menu... opens the checklist of the menu\'s entries',
       {'Properties', 'Open', 'Create shortcut', 'Send to'} <= {t for t, _ in rows}, rows)
-check('... the hidden entry unticked, the rest ticked', rows and all(on == (t != 'Create shortcut') for t, on in rows), rows)
+check('... the hidden entry unticked, the rest ticked',
+      rows and all(on == (t != 'Create shortcut') for t, on in rows if t != 'Dividing line'), rows)
+check('... with the menu\'s dividing lines, which have no tick box',
+      any(t == 'Dividing line' and not on for t, on in rows), rows)
 check('... Cancel changes nothing', ini_text() == before, ini_text())
 customize(tick('Create shortcut', True), 'OK')
 check('ticked and OK: its hide rule goes', 'Create shortcut' not in ini_text() and 'hide1=' not in ini_text(), ini_text())
@@ -292,6 +295,52 @@ check('unticked and OK: hidden again', 'hide1=' in ini_text(), ini_text())
 fly = app.open_context_flyout()
 entries = app.flyout_entries(fly) if fly else []
 check('... and the compact menu leaves it out', fly and 'Create shortcut' not in entries and 'Properties' in entries, entries)
+app.close_menus()
+# the order: "Properties" moved to the top of the entries (Move up until it can't), a dividing
+# line added under it; OK writes the order lines and the compact menu follows them. Reset order
+# puts the built-in order back: no order lines left.
+def select_row(lv, i):
+    k = ctypes.windll.kernel32
+    hp, mem = app._remote(128)
+    try:
+        item = struct.pack('<IiiII', 0, i, 0, 3, 3) + bytes(68)      # LVIS_SELECTED | LVIS_FOCUSED
+        k.WriteProcessMemory(hp, mem, item, len(item), None)
+        send(lv, 0x102B, i, mem)                                    # LVM_SETITEMSTATE
+    finally:
+        k.VirtualFreeEx(hp, mem, 0, 0x8000)
+        k.CloseHandle(hp)
+def press(lv, name):
+    b = next((c for c in children(u.GetParent(lv)) if cls(c) == 'Button' and text(c).replace('&', '') == name), None)
+    if not b or not u.IsWindowEnabled(b):
+        return False
+    send(b, 0x00F5, 0, 0)                                           # BM_CLICK
+    return True
+def to_top(lv, names):
+    select_row(lv, names.index('Properties'))
+    for _ in range(len(names)):
+        if not press(lv, 'Move up'):
+            break
+    rows = [t for t, _ in app.checklist(lv)]
+    select_row(lv, rows.index('Properties') + 1)
+    press(lv, 'Add divider')
+customize(to_top, 'OK')
+check('moved and OK: the order written', 'order1=properties' in ini_text() and 'order2=-' in ini_text(), ini_text())
+check('... the icon row, left as it was, not', 'row1=' not in ini_text(), ini_text())
+fly = app.open_context_flyout()
+entries = [e for e in (app.flyout_entries(fly) if fly else [])]
+pi = entries.index('Properties') if 'Properties' in entries else -1
+check('... the compact menu follows it: Properties above Open, a line under it',
+      0 <= pi < entries.index('Open') and entries[pi + 1] == '-' if 'Open' in entries else False, entries)
+app.close_menus()
+rows = customize(None, 'Cancel')
+names = [t for t, _ in rows]
+check('... the checklist shows the order', 'Properties' in names and names[names.index('Properties') + 1] == 'Dividing line', rows)
+customize(lambda lv, names: press(lv, 'Reset order'), 'OK')
+check('Reset order and OK: the order lines go', 'order1=' not in ini_text() and 'row1=' not in ini_text(), ini_text())
+fly = app.open_context_flyout()
+entries = app.flyout_entries(fly) if fly else []
+check('... the compact menu as built again', 'Open' in entries and 'Properties' in entries and
+      entries.index('Open') < entries.index('Properties'), entries)
 app.close_menus()
 # access key: "Copy &as path" puts the quoted path on the clipboard. (The menu closes when
 # another program takes the foreground, as menus do: someone using the desktop meanwhile

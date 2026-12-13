@@ -344,7 +344,13 @@ std::vector<std::wstring> settings_menu_hidden() {
     return menu_rules_read(read_doc(p));
 }
 
-int settings_update_menu_hidden(const std::vector<MenuChoice>& choices) {
+MenuLayout settings_menu_layout() {
+    std::wstring p = ini_path();       // (read each time, as the promotions)
+    if (p.empty()) return {};
+    return menu_layout_read(read_doc(p));
+}
+
+int settings_update_menu(const std::vector<MenuChoice>& choices, const MenuLayout* order, bool fresh) {
     if (ini_path().empty()) return -1;
     settings_menu_promotions();        // (the section's defaults first: written only to a file without it)
     // (the rules as read under the lock: not a copy read before, which a locked file or another
@@ -352,8 +358,18 @@ int settings_update_menu_hidden(const std::vector<MenuChoice>& choices) {
     bool changed = false;
     if (!update_file([&](IniDoc& d) {
             std::vector<std::wstring> before = menu_rules_read(d), after = menu_rules_update(before, choices);
-            if (after == before) return;
-            menu_rules_write(d, after);
+            if (after != before) {
+                menu_rules_write(d, after);
+                changed = true;
+            }
+            if (!order) return;
+            MenuLayout was = menu_layout_read(d), now = *order;
+            if (!fresh) {                // (a part left out: as it was)
+                now.row = order->row.empty() ? was.row : menu_layout_update(was.row, order->row);
+                now.entries = order->entries.empty() ? was.entries : menu_layout_update(was.entries, order->entries);
+            }
+            if (now.row == was.row && now.entries == was.entries) return;
+            menu_layout_write(d, now);
             changed = true;
         }))
         return -1;

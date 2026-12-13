@@ -383,16 +383,56 @@ static void fly_hide(const std::vector<std::wstring>& rules, std::vector<FlyButt
     list.swap(kept);
 }
 
+// the user's order (settings' [contextmenu] row / order lines) applied to a menu as built
+// (before fly_finish): the buttons and entries moved, the dividing lines theirs
+static void fly_order(const MenuLayout& layout, std::vector<FlyButton>& row, std::vector<FlyEntry>& list) {
+    if (!layout.row.empty()) {
+        std::vector<MenuChoice> items;
+        for (auto& b : row) items.push_back({ b.key, button_name(b) });
+        std::vector<FlyButton> out;
+        for (auto& p : menu_layout_apply(layout.row, items)) out.push_back(row[p.index]);
+        row.swap(out);
+    }
+    if (layout.entries.empty()) return;
+    std::vector<MenuChoice> items;
+    std::vector<const FlyEntry*> entries;
+    bool line = false;
+    for (auto& e : list) {
+        if (e.kind == FlyEntry::Separator) { line = true; continue; }
+        items.push_back({ e.key, menu_plain_text(e.text), true, line && !entries.empty() });
+        entries.push_back(&e);
+        line = false;
+    }
+    std::vector<FlyEntry> out;
+    for (auto& p : menu_layout_apply(layout.entries, items)) {
+        if (p.divider) fly_separator(out);           // (none at the top)
+        out.push_back(*entries[p.index]);
+    }
+    list.swap(out);
+}
+
+// what the user made of the compact menu: its hidden entries and its order (read once per menu)
+struct MenuPrefs {
+    std::vector<std::wstring> hidden;
+    MenuLayout layout;
+};
+static MenuPrefs menu_prefs() { return { settings_menu_hidden(), settings_menu_layout() }; }
+
 // "Customize this menu...": the checklist of everything the menu has (`row`, `list`: as
-// built, nothing hidden); true when the choices changed
+// built - in the built-in order, nothing hidden; the checklist puts the user's order on it);
+// true when the choices changed
 static bool fly_customize(HWND hwnd, const std::vector<FlyButton>& row, const std::vector<FlyEntry>& list) {
     std::vector<std::wstring> rules = settings_menu_hidden();
     std::vector<MenuChoice> buttons, entries;
     for (auto& b : row)
         if (!b.key.empty()) buttons.push_back({ b.key, button_name(b), !menu_rule_hides(rules, b.key, button_name(b)) });
-    for (auto& e : list)
-        if (e.kind != FlyEntry::Separator && !e.key.empty())
-            entries.push_back({ e.key, menu_plain_text(e.text), !menu_rule_hides(rules, e.key, e.text) });
+    bool line = false;
+    for (auto& e : list) {
+        if (e.kind == FlyEntry::Separator) { line = true; continue; }
+        if (!e.key.empty())
+            entries.push_back({ e.key, menu_plain_text(e.text), !menu_rule_hides(rules, e.key, e.text), line && !entries.empty() });
+        line = false;
+    }
     return menu_customize(hwnd, buttons, entries);
 }
 
@@ -501,10 +541,11 @@ struct AppEntries {
     SyncMenu sync;
 };
 
-// The compact menu's row and entries, from the shell menu's `items`, those `hidden` hides left
-// out (null: all kept - the checklist's). Icons loaded for it land in `icons` (caller frees).
+// The compact menu's row and entries, from the shell menu's `items`, in the user's order with
+// those they hid left out (`prefs`; null: as built, all kept - the checklist's). Icons loaded
+// for it land in `icons` (caller frees).
 static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& app, std::vector<HICON>& icons,
-                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list, const std::vector<std::wstring>* hidden) {
+                        std::vector<FlyButton>& row, std::vector<FlyEntry>& list, const MenuPrefs* prefs) {
     bool folder = app.folder, picture = app.picture, text = app.text;
     PlayerOffer media = app.media;
     const SyncMenu& sync = app.sync;
@@ -569,8 +610,9 @@ static void item_flyout(const std::vector<ShellEntry>& items, const AppEntries& 
         if (auto e = find_verb(items, L"opennewwindow")) used.push_back(e);
     }
     fly_other_commands(list, items, used);
+    if (prefs) fly_order(prefs->layout, row, list);
     fly_finish(list);
-    if (hidden) fly_hide(*hidden, row, list);
+    if (prefs) fly_hide(prefs->hidden, row, list);
 }
 
 // The compact flyout (`flyout` builds and tracks it), or with `classic` (Shift held:
@@ -1075,8 +1117,8 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
     if (!classic) {
         auto known = s_menuCache.find(kind);
         bool have = known != s_menuCache.end();
-        // (the hide rules: read once, while the menu thread builds - not again for the late fill)
-        std::vector<std::wstring> hidden = settings_menu_hidden();
+        // (the hide rules and order: read once, while the menu thread builds - not again for the late fill)
+        MenuPrefs prefs = menu_prefs();
         t0 = perf_now();
         bool built = wait_menu(*job, have ? kWaitRemembered : kWaitFirst);
         perf_event("menu.wait", perf_now() - t0, built ? 1 : have ? 2 : 0);
@@ -1084,12 +1126,12 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         if (!built && have) shown = numbered(known->second);
         std::vector<FlyButton> row;
         std::vector<FlyEntry> list;
-        item_flyout(built ? job->entries : shown, app, icons, row, list, &hidden);
+        item_flyout(built ? job->entries : shown, app, icons, row, list, &prefs);
         FlyUpdate later;
         later.ready = job->ready;
         later.fill = [&](std::vector<FlyButton>& r, std::vector<FlyEntry>& l) {
             // (no menu after all: the remembered entries go, they would do nothing)
-            item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, icons, r, l, &hidden);
+            item_flyout(job->menu ? job->entries : std::vector<ShellEntry>(), app, icons, r, l, &prefs);
             return true;
         };
         id = flyout_track(hwnd, pt, row, list, built ? nullptr : &later);
@@ -1321,10 +1363,13 @@ static UINT bg_flyout(HWND hwnd, IContextMenu* cm, HMENU m, POINT pt, HMENU view
     fly_app_verbs(list, items, used);
     if (paste) used.push_back(paste);
     fly_other_commands(list, items, used);
-    fly_finish(list);
     std::vector<FlyButton> shownRow = row;
     std::vector<FlyEntry> shown = list;
-    fly_hide(settings_menu_hidden(), shownRow, shown);
+    MenuPrefs prefs = menu_prefs();
+    fly_order(prefs.layout, shownRow, shown);
+    fly_finish(shown);
+    fly_hide(prefs.hidden, shownRow, shown);
+    fly_finish(list);                                // (the checklist's: as built)
     UINT id = flyout_track(hwnd, pt, shownRow, shown);
     if (id == kFlyCustomize) {
         fly_customize(hwnd, row, list);

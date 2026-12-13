@@ -241,6 +241,57 @@ static void menu_rules() {
           k.get(L"contextmenu", L"hide1") && *k.get(L"contextmenu", L"hide1") == L"Print");
 }
 
+// the compact context menu in the user's order, with their dividing lines
+static void menu_layout() {
+    auto placed = [](const std::vector<MenuPlaced>& p) {
+        std::wstring s;
+        for (auto& x : p) s += (x.divider ? L"|" : L"") + std::to_wstring(x.index) + L" ";
+        return s;
+    };
+    std::vector<MenuChoice> items = {
+        { L"open", L"Open" }, { L"opennewtab", L"Open in new tab" }, { L"properties", L"Properties", true, true },
+        { L"7-Zip", L"7-Zip", true, true }, { L"Take Ownership", L"Take Ownership" },
+    };
+    // no layout: as built, the lines as built
+    CHECK_EQ(placed(menu_layout_apply({}, items)), L"0 1 |2 |3 4 ");
+    // the known ones in the layout's order with its lines; the others after the item they followed
+    std::vector<MenuSlot> layout = { { L"properties" }, { L"open", true }, { L"7-zip" } };
+    CHECK_EQ(placed(menu_layout_apply(layout, items)), L"2 |0 1 3 4 ");
+    // ... matched by the text too ('&' and case aside)
+    CHECK_EQ(placed(menu_layout_apply({ { L"Take &ownership" }, { L"open" } }, items)), L"4 0 1 |2 |3 ");
+    // ... the first one built unknown: at the top; a known one's line is the layout's
+    CHECK_EQ(placed(menu_layout_apply({ { L"properties" } }, items)), L"0 1 2 |3 4 ");
+    // two items on one slot: as built, the line above the first only
+    std::vector<MenuChoice> twins = { { L"play", L"Play with A" }, { L"x", L"X" }, { L"play", L"Play with B" } };
+    CHECK_EQ(placed(menu_layout_apply({ { L"x" }, { L"play", true } }, twins)), L"1 |0 2 ");
+    // the layout after one menu's checklist: its entries as they stand, the other menus' slots
+    // after the slot they followed (with their own lines)
+    std::vector<MenuSlot> old = { { L"A" }, { L"X" }, { L"B", true }, { L"Y", true } };
+    std::vector<MenuSlot> next = menu_layout_update(old, { { L"b" }, { L"a", true } });
+    CHECK((next == std::vector<MenuSlot>{ { L"b" }, { L"Y", true }, { L"a", true }, { L"X" } }));
+    CHECK(menu_layout_update(next, { { L"b" }, { L"a", true } }) == next);     // (no change: the same layout)
+    CHECK((menu_layout_update({}, { { L"a" }, { L"A" }, { L"b", true } }) == std::vector<MenuSlot>{ { L"a" }, { L"b", true } }));
+    // written as row / order lines, a line as "-"; hide lines and promotions kept
+    IniDoc d = ini_parse(L"[contextmenu]\r\npromote1=7-Zip\r\nhide1=Edit\r\n");
+    MenuLayout ml{ { { L"copy" }, { L"cut" } }, { { L"open", true }, { L"properties", true }, { L"Send to" } } };
+    menu_layout_write(d, ml);
+    std::wstring t = ini_serialize(d);
+    CHECK(t.find(L"order1=open\r\norder2=-\r\norder3=properties\r\norder4=Send to") != std::wstring::npos);
+    CHECK(t.find(L"row1=copy\r\nrow2=cut") != std::wstring::npos);
+    MenuLayout back = menu_layout_read(d);
+    CHECK(back.row == ml.row);
+    CHECK((back.entries == std::vector<MenuSlot>{ { L"open" }, { L"properties", true }, { L"Send to" } }));   // (no line above the top)
+    CHECK((menu_rules_read(d) == std::vector<std::wstring>{ L"Edit" } && d.get(L"contextmenu", L"promote1")));
+    // hand-written: lines at the top, doubled or at the end mean one line or none
+    IniDoc h = ini_parse(L"[contextmenu]\r\norder1=-\r\norder2=open\r\norder3=-\r\norder4=-\r\norder5=copy\r\norder6=-\r\n");
+    CHECK((menu_layout_read(h).entries == std::vector<MenuSlot>{ { L"open" }, { L"copy", true } }));
+    // emptied: the lines and their comments go
+    menu_layout_write(d, {});
+    t = ini_serialize(d);
+    CHECK(menu_layout_read(d).empty() && t.find(L"order") == std::wstring::npos && t.find(L"row") == std::wstring::npos);
+    CHECK((menu_rules_read(d) == std::vector<std::wstring>{ L"Edit" }));
+}
+
 static void text_files() {
     // encodings: by the BOM, by zero bytes (UTF-16 without one), UTF-8 where valid, else ANSI
     TextFile f = text_decode("\xEF\xBB\xBFh\xC3\xA9llo");
@@ -1746,6 +1797,7 @@ int wmain(int argc, wchar_t** argv) {
     fuzz();
     user_choice();
     menu_rules();
+    menu_layout();
     text_files();
     note_sessions();
     text_file_saves();

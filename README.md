@@ -24,8 +24,9 @@ File Explorer while starting in well under 100 ms.
 - **Command bar**: in the "…" menu by default; "Show command bar" brings the row back.
 - **Search**: Windows Search where the folder is indexed, otherwise a recursive search.
 - **Compact context menu** with the Windows shell's commands and your own promoted items
-  (see Settings). "Customize this menu..." at its end picks the entries it shows; the
-  classic menu (Shift+right-click, Shift+F10) always has all of them.
+  (see Settings). "Customize this menu..." at its end picks the entries it shows, their
+  order and its dividing lines; the classic menu (Shift+right-click, Shift+F10) always has
+  all of them, as Windows orders them.
 - **File operations** through the shell: copy, move, rename, delete, new items, drag and
   drop, clipboard.
 - **Large folders**: 30,000 files are on screen in ~60 ms and complete in under 0.2 s.
@@ -186,6 +187,14 @@ promote3=Open in My Editor|%ProgramFiles%\MyEditor\editor.exe,0
 ; written by "Customize this menu..."
 hide1=pintohome
 hide2=Give access to
+; the compact menu in your order, also written by "Customize this menu...": rowN for the
+; icon row, orderN for the entries, - for a dividing line (above the entry after it).
+; Entries not listed keep their place after the entry they follow.
+row1=copy
+row2=cut
+order1=properties
+order2=-
+order3=open
 
 [prefs]
 ; 0: Alt+Q is left to other programs (Take a screenshot stays in the "…" menu)

@@ -1126,8 +1126,21 @@ static bool keep_restored_top(PCIDLIST_ABSOLUTE target) {
     return apply_top();
 }
 
+// Renaming starts from F2 and the context menu's Rename (TVM_EDITLABEL), not from the tree's
+// own slow click on the selected node (TVS_EDITLABELS): that started it whenever the open
+// folder was clicked. Explorer's navigation pane doesn't rename on a click either. (>0: the
+// tree is handling a click or its timer - an edit it starts there is refused.)
+static int s_treeClick = 0;
+static std::wstring s_editName;          // the name the edit box started with
+
 static LRESULT CALLBACK tree_input_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
     switch (msg) {
+        case WM_TIMER: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK: {
+            ++s_treeClick;
+            LRESULT r = DefSubclassProc(h, msg, wp, lp);
+            --s_treeClick;
+            return r;
+        }
         case WM_PAINT:
             if (perf_on()) {
                 double t0 = perf_now();
@@ -1136,7 +1149,18 @@ static LRESULT CALLBACK tree_input_subclass(HWND h, UINT msg, WPARAM wp, LPARAM 
                 return r;
             }
             break;
-        case WM_MOUSEWHEEL: case WM_VSCROLL: case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_KEYDOWN:
+        case WM_LBUTTONDOWN:
+            // a click while a name is edited: the name taken first, then the click goes where it
+            // points (the tree's own handling spends the click on ending the edit)
+            if (TreeView_GetEditControl(h)) TreeView_EndEditLabelNow(h, FALSE);
+            s_topPending = false;
+            {
+                ++s_treeClick;
+                LRESULT r = DefSubclassProc(h, msg, wp, lp);
+                --s_treeClick;
+                return r;
+            }
+        case WM_MOUSEWHEEL: case WM_VSCROLL: case WM_RBUTTONDOWN: case WM_KEYDOWN:
             s_topPending = false;           // the user's own scrolling and clicks win
             break;
     }
@@ -1510,6 +1534,7 @@ LRESULT tree_notify(HWND, WPARAM, LPARAM lp) {
         }
         case TVN_BEGINLABELEDITW: {
             auto* nm = (NMTVDISPINFOW*)lp;
+            if (s_treeClick) return TRUE;    // a click on the selected node: no rename
             NodeData* d = node_data(g_tree, nm->item.hItem);
             if (!d || d->kind != NodeKind::Folder || pidl_is_desktop(d->abs)) return TRUE;
             com_ptr<IShellItem> si;
@@ -1518,17 +1543,26 @@ LRESULT tree_notify(HWND, WPARAM, LPARAM lp) {
                 FAILED(si->GetAttributes(SFGAO_CANRENAME, &a)) || !(a & SFGAO_CANRENAME))
                 return TRUE;
             // edit the in-folder name ("DEV"), not a decorated display name
+            s_editName = nm->item.pszText ? nm->item.pszText : L"";
             com_ptr<IShellFolder> parent;
             PCUITEMID_CHILD child = nullptr;
             if (SUCCEEDED(bind_parent(d->abs, parent.put(), &child)) && parent) {
                 std::wstring n = child_name(parent.get(), child, SHGDN_INFOLDER | SHGDN_FOREDITING);
-                if (HWND ed = TreeView_GetEditControl(g_tree)) SetWindowTextW(ed, n.c_str());
+                if (HWND ed = TreeView_GetEditControl(g_tree); ed && !n.empty()) {
+                    SetWindowTextW(ed, n.c_str());
+                    s_editName = n;
+                }
             }
             return FALSE;
         }
         case TVN_ENDLABELEDITW: {
             auto* nm = (NMTVDISPINFOW*)lp;
+            std::wstring was = std::move(s_editName);
+            s_editName.clear();
             if (!nm->item.pszText || !*nm->item.pszText) return FALSE;
+            // left as it was (Enter, or a click elsewhere ending the edit): nothing to rename -
+            // renaming a folder to its own name fails with "the names are the same"
+            if (was == nm->item.pszText) return FALSE;
             NodeData* d = node_data(g_tree, nm->item.hItem);
             if (!d) return FALSE;
             com_ptr<IShellFolder> parent;

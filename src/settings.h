@@ -40,10 +40,15 @@ void settings_set_details_pane(bool v);
 std::vector<std::wstring> settings_menu_promotions();
 // [contextmenu] hideN lines: the compact menu's hidden entries (menurules.h)
 std::vector<std::wstring> settings_menu_hidden();
+// [contextmenu] rowN / orderN lines: the compact menu in the user's order (menurules.h)
+struct MenuLayout;
+MenuLayout settings_menu_layout();
 // one menu's checklist applied to them (menu_rules_update), read and written under the settings
-// lock: 1 changed, 0 nothing to change, -1 not written
+// lock; with `order`, its order too (menu_layout_update, an empty part - row, entries - left
+// as it was; `fresh`: in place of every menu's order - "Reset order" - not merged into it):
+// 1 changed, 0 nothing to change, -1 not written
 struct MenuChoice;
-int settings_update_menu_hidden(const std::vector<MenuChoice>& choices);
+int settings_update_menu(const std::vector<MenuChoice>& choices, const MenuLayout* order = nullptr, bool fresh = false);
 
 // [tree] pinN: the navigation pane's Quick access pins as last read ("<hasKids 0|1>|<path>"),
 // shown at once on the next start while a worker reads the current ones
