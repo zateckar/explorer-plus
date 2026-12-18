@@ -14,6 +14,7 @@ void layout_create_splitters();   // creates the tree (list created in listview.
 void layout_resize(HWND main, int w, int h);
 void layout_relayout();           // resize with the current client size
 DragKind layout_splitter_kind(HWND hwnd, POINT pt);   // splitter under a client point
+void layout_splitter_begin(POINT pt, DragKind kind);  // the press that starts a drag
 void layout_splitter_drag(HWND hwnd, POINT pt, DragKind kind);
 void layout_paint(HDC dc, const RECT& client);         // nav row, search frame, splitter gaps
 RECT layout_search_frame();                            // rounded box around the search edit

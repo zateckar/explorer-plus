@@ -62,17 +62,31 @@ void layout_pane_caption_changed() {
     for (auto& r : s_captions) InvalidateRect(g_main, &r, FALSE);
 }
 
+// the edge a splitter drag moves: the tree's right edge, the details pane's left edge, the
+// first list's right edge
+static int splitter_edge(DragKind kind) {
+    return kind == DragKind::Left ? (int)s_tree.right : kind == DragKind::Right ? (int)s_pane.left : (int)s_lists[0].right;
+}
+
+// where in the gap the splitter was grabbed: the edge keeps that distance to the mouse
+// (else every grab moved it by up to the gap's width, the mouse put at the edge)
+static int s_grabOffset = 0;
+
+void layout_splitter_begin(POINT pt, DragKind kind) { s_grabOffset = pt.x - splitter_edge(kind); }
+
 void layout_splitter_drag(HWND hwnd, POINT pt, DragKind kind) {
     RECT rc{}; GetClientRect(hwnd, &rc);
+    int x = pt.x - s_grabOffset;            // where the edge goes
+    if (x == splitter_edge(kind)) return;   // (not moved: the setting stays as it is, unrounded)
     if (kind == DragKind::Left) {
-        int nx = max((int)S(120), min((int)pt.x, (int)rc.right - S(260)));
+        int nx = max((int)S(120), min(x, (int)rc.right - S(260)));
         g_splitterX = MulDiv(nx, 96, theme_dpi());
     } else if (kind == DragKind::Right) {
-        int nw = max((int)S(140), min((int)(rc.right - pt.x), (int)S(480)));
+        int nw = max((int)S(140), min((int)(rc.right - x), (int)S(480)));
         g_splitterRight = MulDiv(nw, 96, theme_dpi());
     } else if (kind == DragKind::Middle) {
         int listW = s_list.right - s_list.left - splitter_w();
-        if (listW > 0) g_dualSplit = max(150, min(850, (int)MulDiv(pt.x - s_list.left, 1000, listW)));
+        if (listW > 0) g_dualSplit = max(150, min(850, (int)MulDiv(x - s_list.left, 1000, listW)));
     }
     layout_resize(hwnd, rc.right, rc.bottom);
     // only the panes' row moved: its gaps repaint (the rows above don't change)

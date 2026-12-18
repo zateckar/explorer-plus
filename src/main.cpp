@@ -844,7 +844,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_LBUTTONDOWN: {
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             DragKind k = layout_splitter_kind(hwnd, pt);
-            if (k != DragKind::None) { s_dragKind = k; SetCapture(hwnd); return 0; }
+            if (k != DragKind::None) { s_dragKind = k; layout_splitter_begin(pt, k); SetCapture(hwnd); return 0; }
             // a list's caption (two lists): that list
             if (int i = layout_caption_pane_at(pt); i >= 0) {
                 SetFocus(g_panes[i].list);

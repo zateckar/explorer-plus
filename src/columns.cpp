@@ -367,6 +367,11 @@ int columns_compare_extra(const Item* a, const Item* b) {
 // widths are kept at 96 dpi and 100% text size; on screen they grow with both
 static int width96_of(int px) { return MulDiv(px, 96 * 100, theme_dpi() * text_scale()); }
 
+// a column's width in 96-dpi units, read back from the header: the stored width while the
+// header still shows it (px -> 96 dpi -> px rounds, and at many DPI / text sizes a width
+// that went through it comes back 1 px off: every save crept the untouched columns)
+static int width96_kept(int px, int was96) { return SC(was96) == px ? was96 : width96_of(px); }
+
 void columns_rescale() {
     for (int i = 0; i < (int)g_pane->columns.size(); ++i) ListView_SetColumnWidth(g_pane->list, i, SC(g_pane->columns[i].width96));
 }
@@ -381,7 +386,7 @@ static std::wstring current_serialized() {
         if (i < 0 || i >= n) continue;
         Column c = g_pane->columns[i];
         int w = ListView_GetColumnWidth(g_pane->list, i);
-        if (w > 0) c.width96 = width96_of(w);
+        if (w > 0) c.width96 = width96_kept(w, c.width96);
         ordered.push_back(c);
     }
     return columns_serialize(ordered);
@@ -403,9 +408,22 @@ void columns_forget_default() { settings_set_columns_for(kDefaultKey, L""); }
 void columns_widths_changed() {
     for (int i = 0; i < (int)g_pane->columns.size(); ++i) {
         int w = ListView_GetColumnWidth(g_pane->list, i);
-        if (w > 0) g_pane->columns[i].width96 = width96_of(w);
+        if (w > 0) g_pane->columns[i].width96 = width96_kept(w, g_pane->columns[i].width96);
     }
     save_current();
+    // the other list showing the same folder: the same widths (else its next save, of
+    // widths it still holds from before, would put the old ones back)
+    const std::wstring& key = s_columnsKey[g_pane->index];
+    if (key.empty()) return;
+    for (Pane& o : g_panes) {
+        if (&o == g_pane || !o.list || s_columnsKey[o.index] != key) continue;
+        for (int i = 0; i < (int)o.columns.size(); ++i)
+            for (const Column& c : g_pane->columns)
+                if (same_key(c.key, o.columns[i].key) && c.width96 != o.columns[i].width96) {
+                    o.columns[i].width96 = c.width96;
+                    ListView_SetColumnWidth(o.list, i, SC(c.width96));
+                }
+    }
 }
 
 // ------------------------------------------------------------------
