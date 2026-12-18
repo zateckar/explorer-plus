@@ -237,6 +237,12 @@ static LRESULT CALLBACK list_subclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
                 if (list_all_selected()) list_select_none(); else list_select_all();
                 return 0;
             }
+            if (nm->code == HDN_BEGINDRAG || nm->code == HDN_ENDDRAG) {
+                // Name stays the first column (TRUE: the header doesn't start / drop the drag)
+                auto* nh = (NMHEADERW*)lp;
+                int to = nm->code == HDN_ENDDRAG && nh->pitem && (nh->pitem->mask & HDI_ORDER) ? nh->pitem->iOrder : -1;
+                if (!columns_can_move(nh->iItem, to)) return TRUE;
+            }
             if (nm->code == HDN_ENDTRACKW || nm->code == HDN_DIVIDERDBLCLICKW || nm->code == HDN_ENDDRAG) {
                 // (widths / order are final only after the list handled the notification)
                 LRESULT r = DefSubclassProc(h, msg, wp, lp);

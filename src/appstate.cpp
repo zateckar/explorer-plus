@@ -10,7 +10,7 @@ HFONT g_iconFont = nullptr;   // Segoe Fluent Icons
 HFONT g_mdl2Font = nullptr;   // Segoe MDL2 Assets
 HINSTANCE g_hinst = nullptr;
 int  g_splitterX = 280, g_statusH = 24;
-int  g_dualSplit = 500;
+int  g_dualSplit = 5000;
 std::atomic<bool> g_showHidden{ false };
 std::atomic<int> g_showExtensions{ -1 };
 bool g_checkBoxes = false;

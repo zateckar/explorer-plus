@@ -128,7 +128,7 @@ extern HFONT  g_iconFont;       // Segoe Fluent Icons (Win11)
 extern HFONT  g_mdl2Font;       // Segoe MDL2 Assets (Win10 fallback)
 extern HINSTANCE g_hinst;
 extern int    g_splitterX, g_statusH;
-extern int    g_dualSplit;                  // the first list's share of the two lists (per mille)
+extern int    g_dualSplit;                  // the first list's share of the two lists (per 10000)
 extern bool   g_treeVisible;
 extern std::atomic<bool> g_showHidden;
 extern std::atomic<int> g_showExtensions;   // -1 = as Windows does, 0 = hide, 1 = show

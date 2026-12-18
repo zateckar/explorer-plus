@@ -1198,6 +1198,73 @@ app.command(IDM['CLOSETAB']); time.sleep(1.0)
 check('the dual-pane tab shows both lists again', wait_for(lambda: u.IsWindowVisible(list2) and count2() > 0, 5)
       and count2() == len(os.listdir(dual)), count2())
 
+# set sizes don't drift: a splitter grabbed anywhere in its gap and let go where it was stays
+# put, a drag moves it by the mouse's distance, and splitters and column widths come back
+# the same after a restart. Real input (a captured mouse follows the real pointer: posted
+# moves would race it), each press only on our own window, the pointer put back after.
+def client_edge(h, right):
+    r = W.RECT(); u.GetWindowRect(h, ctypes.byref(r))
+    p = W.POINT(r.right if right else r.left, r.top); u.ScreenToClient(app.hwnd, ctypes.byref(p))
+    return p.x
+def splitter_edges():
+    return (client_edge(app.tree, True), client_edge(app.list, True))
+def column_widths(lst):
+    hdr = send(lst, 0x101F, 0, 0)                                       # LVM_GETHEADER
+    return [send(lst, 0x101D, i, 0) for i in range(send(hdr, 0x1200, 0, 0))]   # LVM_GETCOLUMNWIDTH
+def glide_to(x1, y1, steps=10):
+    c = W.POINT(); u.GetCursorPos(ctypes.byref(c))
+    for k in range(1, steps + 1):
+        u.SetCursorPos(c.x + (x1 - c.x) * k // steps, c.y + (y1 - c.y) * k // steps); time.sleep(0.012)
+def splitter_drag(x, dx):
+    """press in the main window at client x (the lists' middle height), a 2 px wiggle, then
+    to x + dx and let go; False when something else covers the point"""
+    r = W.RECT(); u.GetWindowRect(app.list, ctypes.byref(r))
+    p = W.POINT(x, 0); u.ClientToScreen(app.hwnd, ctypes.byref(p))
+    sx, sy = p.x, (r.top + r.bottom) // 2
+    glide_to(sx, sy)
+    if (u.WindowFromPoint(W.POINT(sx, sy)) or 0) != app.hwnd:
+        return False
+    u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.05)                # MOUSEEVENTF_LEFTDOWN
+    glide_to(sx - 2, sy, 3); glide_to(sx + dx, sy, 8); time.sleep(0.05)
+    u.mouse_event(0x0004, 0, 0, 0, 0); time.sleep(0.15)                # MOUSEEVENTF_LEFTUP
+    return True
+pointer = W.POINT(); u.GetCursorPos(ctypes.byref(pointer))
+edges0 = splitter_edges()
+ok = all(splitter_drag(client_edge(app.list, False) - 1, 0) and        # the tree's gap, its far side
+         splitter_drag(client_edge(list2, False) - 1, 0)               # between the lists, its far side
+         for _ in range(3))
+edges1 = splitter_edges()
+if ok:
+    check('splitters grabbed and let go where they were stay put', edges1 == edges0, (edges0, edges1))
+    ok = splitter_drag(client_edge(app.tree, True) + 2, 37)
+    edges_t = splitter_edges()                                         # (the lists' divider keeps its share)
+    ok = ok and splitter_drag(client_edge(app.list, True) + 2, -29)
+    edges1 = splitter_edges()
+    if ok:
+        check('a splitter drag moves it by the mouse\'s distance',
+              abs(edges_t[0] - edges0[0] - 37) <= 1 and abs(edges1[1] - edges_t[1] + 29) <= 1,
+              (edges0, edges_t, edges1))
+if not ok:
+    skip('splitters stay put / follow the mouse', 'the window is covered')
+# a column sized to fit (a double-click on its divider in the header): only that column
+# changes, and it comes back exactly so, not a pixel short (its text cut)
+hdr = send(app.list, 0x101F, 0, 0)
+w0 = column_widths(app.list)
+p = W.POINT(w0[0] - 1, 8); u.ClientToScreen(hdr, ctypes.byref(p))      # Name's divider (in view)
+glide_to(p.x, p.y)
+if (u.WindowFromPoint(p) or 0) == hdr:
+    for _ in range(2):
+        u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.03); u.mouse_event(0x0004, 0, 0, 0, 0); time.sleep(0.03)
+    time.sleep(0.5)
+    w1 = column_widths(app.list)
+    check('a column sized to fit changes only that column',
+          w1[1:] == w0[1:] and w1[0] != w0[0],
+          (w0, w1))
+else:
+    skip('a column sized to fit changes only that column', 'the header is covered at %s' % ((p.x, p.y),))
+u.SetCursorPos(pointer.x, pointer.y)
+widths_before_restart = column_widths(app.list)
+
 # the navigation pane scrolled away from the current folder: it comes back there after a restart
 def tree_top():
     h = send(app.tree, 0x110A, 0x0005, 0)                            # TVGN_FIRSTVISIBLE
@@ -1213,6 +1280,11 @@ app = App(exe, data, settings=ini)
 app.wait_idle(2)
 list2 = winauto.child_by_id(app.hwnd, R['IDC_LIST2'])
 check('text size remembered after restart', row_h() == rows1, (row_h(), rows1))
+check('the splitters are where they were after restart',
+      wait_for(lambda: u.IsWindowVisible(list2) and splitter_edges() == edges1, 5), (edges1, splitter_edges()))
+check('the column widths are as they were after restart',
+      wait_for(lambda: column_widths(app.list) == widths_before_restart, 3),
+      (widths_before_restart, column_widths(app.list)))
 app.command(IDM['TEXT_RESET']); time.sleep(0.5)
 check('Reset text size', row_h() == rows0, (row_h(), rows0))
 check('the sort order is remembered after restart', wait_for(lambda: app.item_text(0) == first_desc, 3),

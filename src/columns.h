@@ -31,5 +31,6 @@ void columns_prepare_sort();                   // resolve g_pane->sortKey before
 void columns_save_sort();                      // remember g_pane's sort order (the user chose it)
 void columns_load_sort();                      // g_pane's sort order as remembered (startup)
 void columns_header_menu(POINT screen);        // header right-click: column chooser
+bool columns_can_move(int subItem, int toOrder);   // a header drag: Name stays first (toOrder -1: a drag's start)
 void columns_widths_changed();                 // the user resized a column
 void columns_rescale();                        // DPI or text size changed: widths follow

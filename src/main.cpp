@@ -643,7 +643,8 @@ static void save_window_state(HWND hwnd) {
     s.widthRight = g_splitterRight;
     s.detailsVisible = detailspane_visible();
     s.treeVisible = g_treeVisible;
-    settings_set_pref(L"dualSplit", g_dualSplit);
+    settings_set_pref(L"dualSplitFine", g_dualSplit);
+    settings_set_pref(L"dualSplit", (g_dualSplit + 5) / 10);
     WINDOWPLACEMENT wpl{ sizeof(wpl) };
     if (GetWindowPlacement(hwnd, &wpl)) {
         // the normal position is in workspace coordinates (relative to the work area);
@@ -1019,7 +1020,12 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         p.view = settings_default_view();
         columns_load_sort();             // the order chosen last
     }
-    g_dualSplit = std::clamp(settings_pref(L"dualSplit", 500), 150, 850);
+    // (per 10000; "dualSplit", per mille, from before, and for an older version: the fine
+    // one counts while it still agrees with it, else an older version moved the split since)
+    int coarseSplit = std::clamp(settings_pref(L"dualSplit", 500), 150, 850);
+    int fineSplit = settings_pref(L"dualSplitFine", -1);
+    g_dualSplit = fineSplit >= 1500 && fineSplit <= 8500 && (fineSplit + 5) / 10 == coarseSplit
+                ? fineSplit : coarseSplit * 10;
     g_showHidden = settings_show_hidden();
     g_checkBoxes = settings_pref(L"checkBoxes", 0) != 0;
     g_cmdBarVisible = settings_pref(L"commandBar", 0) != 0;

@@ -365,7 +365,14 @@ int columns_compare_extra(const Item* a, const Item* b) {
 
 // the shown set in display order with the current widths
 // widths are kept at 96 dpi and 100% text size; on screen they grow with both
-static int width96_of(int px) { return MulDiv(px, 96 * 100, theme_dpi() * text_scale()); }
+// (the smallest width that shows at least px: not every px has a 96-dpi width of its own, and
+// a column sized to fit its text must not come back a pixel short, the text cut by "...")
+static int width96_of(int px) {
+    int w = std::max(1, MulDiv(px, 96 * 100, theme_dpi() * text_scale()));
+    while (SC(w) < px) ++w;
+    while (w > 1 && SC(w - 1) >= px) --w;
+    return w;
+}
 
 // a column's width in 96-dpi units, read back from the header: the stored width while the
 // header still shows it (px -> 96 dpi -> px rounds, and at many DPI / text sizes a width
@@ -392,10 +399,52 @@ static std::wstring current_serialized() {
     return columns_serialize(ordered);
 }
 
+// the other list showing the same folder takes the set just saved: else its next save, of
+// the set it still holds, would put the old one back (a column added here gone again, the
+// old order, the old widths)
+static void sync_other_list(const std::wstring& key, const std::wstring& saved) {
+    ColumnSet set = columns_parse(saved);
+    if (set.empty()) return;
+    for (Pane& o : g_panes) {
+        if (&o == g_pane || !o.list || s_columnsKey[o.index] != key) continue;
+        // (on its way to another folder: that folder's columns come with its listing)
+        if (folder_settings_key(o.current) != key) continue;
+        PaneScope ps(&o);
+        int n = (int)o.columns.size();
+        bool sameKeys = (int)set.size() == n;
+        std::vector<int> order;                  // the saved display order, as o's column indexes
+        for (int k = 0; sameKeys && k < n; ++k) {
+            auto it = std::find_if(o.columns.begin(), o.columns.end(),
+                                   [&](const Column& c) { return same_key(c.key, set[k].key); });
+            if (it == o.columns.end()) sameKeys = false;
+            else order.push_back((int)(it - o.columns.begin()));
+        }
+        if (!sameKeys) {
+            // another set: o's items carry values for its own columns, so it lists again
+            columns_apply(set);
+            navigation_refresh();
+            continue;
+        }
+        for (int k = 0; k < n; ++k) {
+            Column& c = o.columns[order[k]];
+            if (c.width96 == set[k].width96) continue;
+            c.width96 = set[k].width96;
+            ListView_SetColumnWidth(o.list, order[k], SC(c.width96));
+        }
+        std::vector<int> now(n);
+        if (ListView_GetColumnOrderArray(o.list, n, now.data()) && now != order) {
+            ListView_SetColumnOrderArray(o.list, n, order.data());
+            InvalidateRect(o.list, nullptr, TRUE);
+        }
+    }
+}
+
 static void save_current() {
-    const std::wstring& key = s_columnsKey[g_pane->index];
+    const std::wstring key = s_columnsKey[g_pane->index];
     if (g_pane->columns.empty() || key.empty()) return;
-    settings_set_columns_for(key, current_serialized());
+    std::wstring s = current_serialized();
+    settings_set_columns_for(key, s);
+    sync_other_list(key, s);
 }
 
 void columns_set_default_from_current() {
@@ -405,25 +454,19 @@ void columns_set_default_from_current() {
 
 void columns_forget_default() { settings_set_columns_for(kDefaultKey, L""); }
 
+// the remembered set keeps Name first (normalize): a header showing another order would go
+// back to it on the next listing, so the header doesn't take one
+bool columns_can_move(int subItem, int toOrder) {
+    if (subItem < 0 || subItem >= (int)g_pane->columns.size()) return false;
+    return g_pane->columns[subItem].kind != COL_NAME && toOrder != 0;
+}
+
 void columns_widths_changed() {
     for (int i = 0; i < (int)g_pane->columns.size(); ++i) {
         int w = ListView_GetColumnWidth(g_pane->list, i);
         if (w > 0) g_pane->columns[i].width96 = width96_kept(w, g_pane->columns[i].width96);
     }
     save_current();
-    // the other list showing the same folder: the same widths (else its next save, of
-    // widths it still holds from before, would put the old ones back)
-    const std::wstring& key = s_columnsKey[g_pane->index];
-    if (key.empty()) return;
-    for (Pane& o : g_panes) {
-        if (&o == g_pane || !o.list || s_columnsKey[o.index] != key) continue;
-        for (int i = 0; i < (int)o.columns.size(); ++i)
-            for (const Column& c : g_pane->columns)
-                if (same_key(c.key, o.columns[i].key) && c.width96 != o.columns[i].width96) {
-                    o.columns[i].width96 = c.width96;
-                    ListView_SetColumnWidth(o.list, i, SC(c.width96));
-                }
-    }
 }
 
 // ------------------------------------------------------------------
