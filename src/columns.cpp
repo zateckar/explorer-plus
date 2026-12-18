@@ -212,9 +212,11 @@ static bool same_set(const ColumnSet& a, const ColumnSet& b) {
 // starts, the columns only when its listing arrives
 static std::wstring s_columnsKey[kPanes];
 
-void columns_apply(const ColumnSet& cols) {
+void columns_apply(const ColumnSet& cols, bool keepWidths) {
     if (cols.empty() || !g_pane->list) return;
-    s_columnsKey[g_pane->index] = folder_settings_key(g_pane->current);   // (called with the listing of g_pane->current)
+    std::wstring key = folder_settings_key(g_pane->current);   // (called with the listing of g_pane->current)
+    bool sameFolder = s_columnsKey[g_pane->index] == key;
+    s_columnsKey[g_pane->index] = std::move(key);
     // a sort by a column this folder doesn't have falls back to Name
     if (g_pane->sortColumn == COL_EXTRA &&
         std::none_of(cols.begin(), cols.end(), [](const Column& c) { return same_key(c.key, g_pane->sortKey); })) {
@@ -222,6 +224,10 @@ void columns_apply(const ColumnSet& cols) {
         g_pane->sortAsc = true;
     }
     if (same_set(cols, g_pane->columns)) return;
+    if (keepWidths && sameFolder && cols.size() == g_pane->columns.size() &&
+        std::equal(cols.begin(), cols.end(), g_pane->columns.begin(),
+                   [](const Column& a, const Column& b) { return same_key(a.key, b.key) && a.extra == b.extra; }))
+        return;                         // the same folder and columns: the widths shown are the newer ones
     g_pane->columns = cols;
     SendMessageW(g_pane->list, WM_SETREDRAW, FALSE, 0);
     HWND hdr = ListView_GetHeader(g_pane->list);

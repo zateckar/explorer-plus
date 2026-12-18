@@ -69,7 +69,7 @@ struct Argon2Params { uint32_t memKiB = 256 * 1024, passes = 3; };
 bool argon2id(std::string_view pass, const uint8_t* salt, size_t saltLen, const Argon2Params& p, Key& out);
 Argon2Params argon2_default();             // 256 MiB / 3 passes (EXPLORERPLUS_SYNC_KDF_KIB: tests only)
 // parameters read from the storage (untrusted): within these, or the wrap is refused
-constexpr uint32_t kArgon2MaxKiB = 1024 * 1024, kArgon2MaxPasses = 10;
+constexpr uint32_t kArgon2MaxKiB = 512 * 1024, kArgon2MaxPasses = 10;   // (a vault header's cost: twice the default's memory at most)
 bool argon2_params_ok(const Argon2Params& p);
 
 // X25519

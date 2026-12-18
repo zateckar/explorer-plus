@@ -4,6 +4,7 @@
 
 static std::wstring s_left, s_right;
 static int s_hover = -1;
+static int s_down = -1;            // the toggle the button went down on
 static HWND s_tip = nullptr;
 
 // right-side view toggles
@@ -100,9 +101,16 @@ static LRESULT CALLBACK status_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             s_hover = -1; InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
-        case WM_LBUTTONUP:
-            if (s_hover >= 0) SendMessageW(g_main, WM_COMMAND, kCmd[s_hover], 0);
+        case WM_LBUTTONDOWN:
+            s_down = s_hover;
             return 0;
+        case WM_LBUTTONUP: {
+            // (pressed and released on the same toggle: a drag let go over it is no click)
+            int was = s_down;
+            s_down = -1;
+            if (s_hover >= 0 && s_hover == was) SendMessageW(g_main, WM_COMMAND, kCmd[s_hover], 0);
+            return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }

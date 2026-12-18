@@ -98,9 +98,11 @@ std::string root_identity(const std::wstring& root) {
 }
 
 HANDLE open_for_read(const std::wstring& full) {
-    // (deleting or renaming it meanwhile stays possible: the next pass sees that)
-    return CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN,
-                       nullptr);
+    // (deleting or renaming it meanwhile stays possible: the next pass sees that. Writers too: a
+    // log or an open document still syncs; a write meanwhile shows in the size and time checked
+    // after the read, and the file is then taken again)
+    return CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                       FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
 }
 
 bool file_identity(HANDLE h, uint64_t& size, uint64_t& mtime, uint64_t& fileId, uint32_t* attrs) {
@@ -206,11 +208,16 @@ bool recycle(const std::wstring& full, const std::wstring& trashDir, const RelPa
     if (!trashDir.empty()) {
         SYSTEMTIME t;
         GetLocalTime(&t);
-        wchar_t stamp[32];
-        swprintf(stamp, 32, L"%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-        std::wstring dest = syncpath::to_local(trashDir + L"\\" + stamp, rel);
+        wchar_t stamp[40];
+        swprintf(stamp, 40, L"%04u%02u%02u-%02u%02u%02u-%03u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                 t.wMilliseconds);
+        // never over an earlier copy in the trash (the same file deleted twice in a moment)
+        std::wstring base = trashDir + L"\\" + stamp;
+        std::wstring dest = syncpath::to_local(base, rel);
+        for (int i = 2; GetFileAttributesW(dest.c_str()) != INVALID_FILE_ATTRIBUTES && i < 1000; ++i)
+            dest = syncpath::to_local(base + L"-" + std::to_wstring(i), rel);
         make_dirs(dest.substr(0, dest.find_last_of(L'\\')));
-        return MoveFileExW(full.c_str(), dest.c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING) != 0;
+        return MoveFileExW(full.c_str(), dest.c_str(), MOVEFILE_COPY_ALLOWED) != 0;
     }
     // the shell's Recycle Bin: shell items take ordinary paths (up to MAX_PATH)
     std::wstring p = full;

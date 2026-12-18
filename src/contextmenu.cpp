@@ -1053,6 +1053,20 @@ static UINT built_id(const MenuJob& j, const ShellEntry& shown) {
     return id;
 }
 
+// the list's selection is still the items the menu was built for (in any order): the verbs that
+// act on the selection itself only run then, not on whatever is picked by now
+static bool selection_is_menus_items(IShellFolder* parent, PCUITEMID_CHILD_ARRAY apidl, UINT cidl) {
+    auto live = list_selected_pidls();
+    if (live.size() != cidl) return false;
+    auto same = [&](PCUITEMID_CHILD a, PCUITEMID_CHILD b) {
+        HRESULT r = parent->CompareIDs(SHCIDS_CANONICALONLY, reinterpret_cast<PCIDLIST_ABSOLUTE>(a), reinterpret_cast<PCIDLIST_ABSOLUTE>(b));
+        return SUCCEEDED(r) && (SHORT)HRESULT_CODE(r) == 0;
+    };
+    for (UINT i = 0; i < cidl; ++i)
+        if (std::none_of(live.begin(), live.end(), [&](PCITEMID_CHILD c) { return same(c, apidl[i]); })) return false;
+    return true;
+}
+
 static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE folderAbs,
                     PCUITEMID_CHILD_ARRAY apidl, UINT cidl, MenuSource src) {
     auto job = std::make_shared<MenuJob>();
@@ -1191,6 +1205,11 @@ static void show_cm(HWND hwnd, POINT pt, IShellFolder* parent, PCIDLIST_ABSOLUTE
         CoTaskMemFree(f);
     } else if (id >= kIdFirst && id <= kIdLast) {
         std::wstring verb = job_verb(*job, id);
+        // rename / delete / cut / copy act on the list's selection: not if it has changed since the
+        // menu was opened (other files would be hit)
+        bool onSelection = src == MenuSource::List &&
+                           (verb == L"rename" || verb == L"delete" || verb == L"cut" || verb == L"copy");
+        if (onSelection && !selection_is_menus_items(parent, apidl, cidl)) { MessageBeep(MB_ICONASTERISK); return; }
         // verbs the app handles itself so they act inside this window
         if ((verb == L"open" || verb == L"explore") && folder) {
             PIDLIST_ABSOLUTE f = full();

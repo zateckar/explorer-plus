@@ -1,6 +1,7 @@
 #include "sync_s3.h"
 #include "http.h"
 #include "sigv4.h"
+#include <set>
 
 namespace sync {
 
@@ -283,6 +284,7 @@ private:
 
     Result list_raw(const std::string& prefix, std::vector<S3Object>& out, Progress& p, int maxKeys = 1000) {
         std::string token;
+        std::set<std::string> seen;          // every token sent: a store that cycles them would never end
         for (;;) {
             std::vector<std::pair<std::string, std::string>> q = { { "list-type", "2" }, { "prefix", prefix }, { "max-keys", std::to_string(maxKeys) } };
             if (!token.empty()) q.push_back({ "continuation-token", token });
@@ -293,6 +295,7 @@ private:
             if (!parse_list_objects(r.body, out, truncated, next)) return Result::fail(Status::Fatal, L"The storage's listing couldn't be read.");
             if (!truncated || maxKeys == 1) return {};
             if (next.empty()) return Result::fail(Status::Fatal, L"The storage's listing couldn't be read.");   // (truncated, no way on)
+            if (!seen.insert(next).second) return Result::fail(Status::Fatal, L"The storage's listing repeated a page (it would never end).");
             token = next;
             if (p.cancelled()) return Result::fail(Status::Cancelled);
         }

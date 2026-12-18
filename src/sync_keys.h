@@ -70,7 +70,7 @@ public:
     virtual ~KeyStore() = default;
     virtual bool load_ring(Ring& r) = 0;
     virtual bool save_ring(const Ring& r) = 0;
-    virtual bool load_device(DeviceKey& d) = 0;
+    virtual bool load_device(DeviceKey& d, bool& missing) = 0;   // missing: nothing stored (not an unreadable one)
     virtual bool save_device(const DeviceKey& d) = 0;
     virtual void forget() = 0;               // "forget my keys on this device"
 };

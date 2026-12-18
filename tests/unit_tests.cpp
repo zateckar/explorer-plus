@@ -87,6 +87,13 @@ static void ini_set_erase() {
     CHECK_EQ(ini_serialize(d), L"[s]\r\nA=3\r\n[new]\r\nk=v\r\n");
     d.replace(L"s", { { L"x", L"1" }, { L"y", L"2" } });
     CHECK(d.entries(L"s").size() == 2 && *d.get(L"s", L"y") == L"2");
+    // values the parse would change (quoted, blank at an end) read back as they were written
+    for (const wchar_t* v : { L"\"quoted\"", L" lead", L"trail\t", L"\"", L"a \"b\" c", L"" }) {
+        IniDoc q;
+        q.set(L"s", L"k", v);
+        IniDoc back = ini_parse(ini_serialize(q));
+        CHECK(back.get(L"s", L"k") && *back.get(L"s", L"k") == v);
+    }
 }
 
 static void ini_keys() {
@@ -973,6 +980,26 @@ static void queue_shuffle() {
     n = 0;
     for (int i = q.current(); i >= 0 && n < 30; i = q.next(false), ++n) q.set_current(i);
     CHECK(n == 22);
+    // one picked further on in a shuffled order: the ones it jumped over still play after it;
+    // Previous from there leads back to the one that was playing
+    {
+        PlayQueue j;
+        j.seed(3);
+        j.replace(names(20));
+        j.set_current(0);
+        j.set_shuffle(true);
+        PlayQueue walk = j;                                  // (the tenth in its order, found on a copy)
+        int ahead = 0;
+        for (int k = 0; k < 10; ++k) { ahead = walk.next(false); walk.set_current(ahead); }
+        PlayQueue plain = j;                                  // (Next / Previous: no reorder)
+        plain.set_current(ahead);
+        CHECK(plain.previous() != 0);
+        j.pick(ahead);
+        CHECK(j.previous() == 0);
+        int played = 0;
+        for (int i = j.current(); i >= 0 && played < 25; i = j.next(false), ++played) j.set_current(i);
+        CHECK(played == 19);
+    }
     // ids: none shared between queues (the tags read find their entry in any of them)
     PlayQueue a, b;
     a.replace(names(2));

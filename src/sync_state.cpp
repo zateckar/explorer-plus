@@ -177,7 +177,15 @@ void StateStore::append(uint8_t type, const std::string& payload) {
     if (m_log == INVALID_HANDLE_VALUE) return;
     std::string r = record(type, payload);
     DWORD w = 0;
-    WriteFile(m_log, r.data(), (DWORD)r.size(), &w, nullptr);
+    if (!WriteFile(m_log, r.data(), (DWORD)r.size(), &w, nullptr) || w != r.size()) {
+        // a partial record would stop the load at it and drop every record after it: the log
+        // cut back to its last whole record, and the state written out whole (it has this change)
+        LARGE_INTEGER at;
+        at.QuadPart = (LONGLONG)m_logBytes;
+        if (SetFilePointerEx(m_log, at, nullptr, FILE_BEGIN)) SetEndOfFile(m_log);
+        compact();
+        return;
+    }
     m_logBytes += w;
     if (m_logBytes > 4 * 1024 * 1024 && m_logBytes > m_snapBytes) compact();
 }

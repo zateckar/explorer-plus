@@ -484,9 +484,21 @@ private:
         if (Result r = ensure_mirror(p); !r.ok()) return r;
         proc::Result r = git({ L"ls-remote", m_o.url, ref() }, p);
         if (!r.ok()) return fail(r, L"git ls-remote");
+        // ls-remote matches a pattern against a ref's tail: only the line naming this ref exactly is its tip
         tip.clear();
-        size_t tab = r.out.find('\t');
-        if (tab != std::string::npos && tab >= 40) tip = r.out.substr(0, tab);
+        const std::string want = sync::to_utf8(ref());
+        for (size_t i = 0; i < r.out.size();) {
+            size_t e = r.out.find('\n', i);
+            if (e == std::string::npos) e = r.out.size();
+            std::string line = r.out.substr(i, e - i);
+            i = e + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            size_t tab = line.find('\t');
+            if (tab != std::string::npos && tab >= 40 && line.compare(tab + 1, std::string::npos, want) == 0) {
+                tip = line.substr(0, tab);
+                break;
+            }
+        }
         return {};
     }
 

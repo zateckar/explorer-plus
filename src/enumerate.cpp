@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <cwctype>
 #include "perf.h"
+#include "navigation.h"
 
 // ---------------------------------------------------------------
 // item lifecycle
@@ -1173,6 +1174,7 @@ struct ChangeResult {
     std::vector<std::wstring> keys;   // every name touched (lowercased): its item is replaced or goes
     std::vector<Item*> items;         // the ones that are there (and shown) now
     bool overlaysRead = false;        // their overlays were read (0: none, not "not yet")
+    bool failed = false;              // the folder could not be bound here: list it again instead
 };
 
 static void change_apply(void* payload);
@@ -1221,6 +1223,8 @@ static void change_worker(ChangeJob* job) {
             it->overlay = ov;
             res->items.push_back(it);
         }
+    } else {
+        res->failed = true;              // (no keys: nothing to replace; a refresh reads it)
     }
 }
 
@@ -1230,7 +1234,16 @@ static void change_apply(void* payload) {
     std::unique_ptr<ChangeResult> r(static_cast<ChangeResult*>(payload));
     es().changeRunning = false;
     // another listing started meanwhile: it lists the folder as it is now
-    if (r->opId != g_pane->enumId.load() || r->opId != es().completeOpId || r->keys.empty()) {
+    if (r->opId != g_pane->enumId.load() || r->opId != es().completeOpId) {
+        free_items(r->items);
+        return;
+    }
+    // the folder could not be read here: a refresh reads the changes instead (else they are lost)
+    if (r->failed) {
+        navigation_refresh();
+        return;
+    }
+    if (r->keys.empty()) {
         free_items(r->items);
         return;
     }
@@ -1428,7 +1441,7 @@ void enum_apply_op(HeapEnumOp* op) {
 
     // the header first (not under g_pane->itemsMx: it repaints through LVN_GETDISPINFO), then
     // the items it describes
-    columns_apply(op->columns);
+    columns_apply(op->columns, true);   // (its copy is from the start: widths set since stay)
     size_t thumbsKept = 0;
     {
         std::lock_guard<std::mutex> lk(g_pane->itemsMx);
@@ -1495,6 +1508,15 @@ void enum_apply_op(HeapEnumOp* op) {
 }
 
 void enum_sort_items() {
+    // rows must not move under a rename box (folder sizes sort in while it is open): later
+    // (one held sort does for every one asked meanwhile: folder sizes ask once per folder)
+    if (rename_box_open()) {
+        static const AsyncHandler sortLater = [](void*) { enum_sort_items(); };
+        auto& held = es().held;
+        if (std::none_of(held.begin(), held.end(), [](const HeldApply& h) { return h.apply == sortLater; }))
+            hold_while_renaming(sortLater, nullptr);
+        return;
+    }
     PerfScope ps("sort");
     int n = 0;
     std::vector<int> reselect;

@@ -14,6 +14,9 @@ struct View {
 
 // view application (defined in main.cpp; uses settings + listview)
 void set_view_mode(const View& v, bool persist);
+// (main.cpp) the window's layout or a setting changed: saved once things settle, about 1.5 s on
+// (UI thread; a crash then loses nothing set before)
+void layout_save_soon();
 
 // --- details columns (columns.cpp) ---
 // built-in columns read fixed Item fields; the codes double as g_sortColumn values

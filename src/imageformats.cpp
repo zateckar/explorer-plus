@@ -79,8 +79,9 @@ bool tga_decode(const uint8_t* d, size_t n, RawImage& out) {
         for (unsigned i = 0; i < cmapLen; ++i) cmap.push_back(colour(d + pos + i * eb, cmapBits, cmapBits == 32 || alphaBits));
         pos += (size_t)cmapLen * eb;
     }
-    if (!alloc(out, w, h, n, 64)) return false;
+    // (a run packet is 128 pixels for one pixel's bytes plus its header: that many at most per byte)
     unsigned pb = (bpp + 7) / 8;
+    if (!alloc(out, w, h, n, rle ? 128 / (pb + 1) : 1)) return false;
     bool alphaPx = base == 2 && (bpp == 32 || (bpp == 16 && alphaBits));
     auto read_px = [&](const uint8_t* p) -> uint32_t {
         if (base == 1) {
@@ -204,7 +205,8 @@ bool hdr_decode(const uint8_t* d, size_t n, RawImage& out) {
     char ya[2] = {}, xa[2] = {};
     if (sscanf(s.c_str(), "%c%c %ld %c%c %ld", &ys, &ya[0], &hh, &xs, &xa[0], &ww) != 6 || ya[0] != 'Y' || xa[0] != 'X')
         return false;
-    if (!size_ok(ww, hh, n, 256) || hh > (long)(n / 4)) return false;     // (each line at least 4 bytes)
+    // (the new run codes give 16 pixels a byte at most; the old flat runs 64: the bound for both)
+    if (!size_ok(ww, hh, n, 64) || hh > (long)(n / 4)) return false;     // (each line at least 4 bytes)
     bool bottomUp = ys == '+', rightToLeft = xs == '-';
     std::vector<float> rgb((size_t)ww * hh * 3);
     std::vector<uint8_t> sc((size_t)ww * 4);
@@ -237,6 +239,7 @@ bool hdr_decode(const uint8_t* d, size_t n, RawImage& out) {
                 const uint8_t* p = d + pos;
                 pos += 4;
                 if (p[0] == 1 && p[1] == 1 && p[2] == 1 && x > 0) {
+                    if (shift > 8) return false;    // (a line of 65535 pixels at most: two runs; more is damage, and a wider shift is undefined)
                     long cnt = (long)p[3] << shift;
                     for (long k = 0; k < cnt && x < ww; ++k, ++x) std::memcpy(&sc[(size_t)x * 4], &sc[(size_t)(x - 1) * 4], 4);
                     shift += 8;
@@ -320,7 +323,8 @@ bool psd_decode(const uint8_t* d, size_t n, RawImage& out) {
     if (pos + 2 > n) return false;
     unsigned compression = be16(d + pos);
     pos += 2;
-    if (!alloc(out, w, h, n, 64)) return false;
+    // (every colour plane is packed at 64 bytes a byte at most: all of them together bound it)
+    if (!alloc(out, w, h, n, 64 / (long long)need)) return false;
     size_t rowBytes = depth == 1 ? (w + 7) / 8 : (size_t)w * (depth / 8);
     // the colour channels, planar, as 8-bit values
     std::vector<std::vector<uint8_t>> planes(need, std::vector<uint8_t>((size_t)w * h));

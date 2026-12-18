@@ -64,6 +64,9 @@ Response send(const Request& r) {
     WinHttpSetTimeouts(req.h, (int)r.timeoutMs, (int)r.timeoutMs, (int)r.timeoutMs, (int)r.timeoutMs);
     DWORD noRedirect = WINHTTP_DISABLE_REDIRECTS;            // a signed request must not wander off
     WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &noRedirect, sizeof(noRedirect));
+    // a CR or LF in a name or value would start a header of its own (injection)
+    for (auto& [k, v] : r.headers)
+        if (k.find_first_of(":\r\n") != std::string::npos || v.find_first_of("\r\n") != std::string::npos) { resp.error = ERROR_INVALID_PARAMETER; return resp; }
     std::wstring hdrs;
     for (auto& [k, v] : r.headers) hdrs += sync::from_utf8(k) + L": " + sync::from_utf8(v) + L"\r\n";
     uint64_t len = r.bodyText ? r.bodyText->size() : r.body ? r.body->size() : 0;
@@ -115,6 +118,9 @@ Response send(const Request& r) {
         } else if (resp.body.size() < (64u << 20)) resp.body.append(buf.data(), n);
         else { resp.error = ERROR_BUFFER_OVERFLOW; resp.status = 0; return resp; }   // (not cut short silently)
     }
+    // a body shorter than its Content-Length was cut off (no body at all for a HEAD, 204, 304)
+    bool bodyless = r.method == "HEAD" || status == 204 || status == 304 || (status >= 100 && status < 200);
+    if (!resp.sinkStopped && !bodyless && !cl.empty() && got != total) { resp.error = ERROR_CONNECTION_ABORTED; resp.status = 0; }
     return resp;
 }
 

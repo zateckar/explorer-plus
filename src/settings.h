@@ -16,8 +16,11 @@ View int_to_view(int x);
 
 std::wstring settings_file_path();      // settings.ini (or EXPLORERPLUS_SETTINGS'); empty: none
 void settings_load_all();
-bool settings_save_all();               // false: the file couldn't be written (changes kept for a retry)
+// false: the file couldn't be written (changes kept for a retry); closing: the window's place
+// is written even unchanged since this window's last save (the last window closed wins)
+bool settings_save_all(bool closing = false);
 bool settings_dirty();                  // changes not saved yet
+void settings_set_change_hook(void (*f)());   // called on every change kept (then a save soon)
 View settings_default_view();
 void settings_set_default_view(const View& v);
 const View* settings_view_for(const std::wstring& folderKey);

@@ -62,10 +62,13 @@ bool put(const std::wstring& name, const std::vector<uint8_t>& blob) {
     return CredWriteW(&c, 0) != 0;
 }
 
-bool get(const std::wstring& name, std::vector<uint8_t>& blob) {
+bool get(const std::wstring& name, std::vector<uint8_t>& blob, bool* notFound) {
     blob.clear();
     PCREDENTIALW c = nullptr;
-    if (!CredReadW(target(name).c_str(), CRED_TYPE_GENERIC, 0, &c)) return false;
+    if (!CredReadW(target(name).c_str(), CRED_TYPE_GENERIC, 0, &c)) {
+        if (notFound) *notFound = GetLastError() == ERROR_NOT_FOUND;
+        return false;
+    }
     blob.assign(c->CredentialBlob, c->CredentialBlob + c->CredentialBlobSize);
     SecureZeroMemory(c->CredentialBlob, c->CredentialBlobSize);
     CredFree(c);

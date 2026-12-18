@@ -80,8 +80,10 @@ struct Child {
 static bool spawn(const std::wstring& exe, const std::vector<std::wstring>& args, const Options& o, Child& c) {
     SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
     HANDLE inR = nullptr, outW = nullptr, errW = nullptr;
-    if (!CreatePipe(&inR, &c.in, &sa, 1 << 16) || !CreatePipe(&c.out, &outW, &sa, 1 << 16) || !CreatePipe(&c.err, &errW, &sa, 1 << 16))
+    if (!CreatePipe(&inR, &c.in, &sa, 1 << 16) || !CreatePipe(&c.out, &outW, &sa, 1 << 16) || !CreatePipe(&c.err, &errW, &sa, 1 << 16)) {
+        for (HANDLE h : { inR, outW, errW }) if (h) CloseHandle(h);     // (the ones made; Child closes its own)
         return false;
+    }
     SetHandleInformation(c.in, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(c.out, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(c.err, HANDLE_FLAG_INHERIT, 0);
@@ -182,9 +184,10 @@ Result run(const std::wstring& exe, const std::vector<std::wstring>& args, const
         if (o.cancelled && o.cancelled()) { r.cancelled = true; TerminateJobObject(c.job, 1); }
         if (o.timeoutMs && GetTickCount64() - start > o.timeoutMs) { r.timedOut = true; TerminateJobObject(c.job, 1); }
     }
-    inT.join();
-    // grandchildren may hold the pipes open: once the child is gone, end them too
+    // grandchildren may hold the pipes open: once the child is gone, end them too - before the
+    // stdin writer is joined (a full pipe a grandchild holds would block that write for good)
     TerminateJobObject(c.job, 0);
+    inT.join();
     outT.join();
     errT.join();
     GetExitCodeProcess(c.proc, &r.exitCode);

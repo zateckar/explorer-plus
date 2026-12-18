@@ -284,7 +284,13 @@ check('... the hidden entry unticked, the rest ticked',
       rows and all(on == (t != 'Create shortcut') for t, on in rows if t != 'Dividing line'), rows)
 check('... with the menu\'s dividing lines, which have no tick box',
       any(t == 'Dividing line' and not on for t, on in rows), rows)
-check('... Cancel changes nothing', ini_text() == before, ini_text())
+def menu_section(text):                                                # ([contextmenu]: the rest may be saved any time)
+    lines, on = [], False
+    for l in text.splitlines():
+        if l.startswith('['): on = l.strip().lower() == '[contextmenu]'
+        elif on: lines.append(l)
+    return lines
+check('... Cancel changes nothing', menu_section(ini_text()) == menu_section(before), ini_text())
 customize(tick('Create shortcut', True), 'OK')
 check('ticked and OK: its hide rule goes', 'Create shortcut' not in ini_text() and 'hide1=' not in ini_text(), ini_text())
 fly = app.open_context_flyout()
@@ -1244,6 +1250,16 @@ if ok:
         check('a splitter drag moves it by the mouse\'s distance',
               abs(edges_t[0] - edges0[0] - 37) <= 1 and abs(edges1[1] - edges_t[1] + 29) <= 1,
               (edges0, edges_t, edges1))
+        # written within seconds, not only at exit (a crash keeps it)
+        def splitter_saved():
+            try:
+                return next((l.split('=', 1)[1] for l in ini_text().splitlines() if l.startswith('splitter=')), None)
+            except OSError:                                                  # (being replaced this moment)
+                return None
+        tree96 = round((edges1[0]) * 96 / u.GetDpiForWindow(app.hwnd))
+        check('the splitter dragged is in the settings file within seconds',
+              wait_for(lambda: splitter_saved() is not None and abs(int(splitter_saved()) - tree96) <= 1, 5),
+              (splitter_saved(), tree96))
 if not ok:
     skip('splitters stay put / follow the mouse', 'the window is covered')
 # a column sized to fit (a double-click on its divider in the header): only that column

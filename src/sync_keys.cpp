@@ -258,10 +258,13 @@ public:
         crypto::wipe(b.data(), b.size());
         return ok;
     }
-    bool load_device(DeviceKey& d) override {
+    bool load_device(DeviceKey& d, bool& missing) override {
         Bytes b;
-        bool ok = credstore::get(L"sync.device", b) && parse_device_blob(b, d);
+        bool nf = false;
+        bool got = credstore::get(L"sync.device", b, &nf);
+        bool ok = got && parse_device_blob(b, d);
         crypto::wipe(b.data(), b.size());
+        missing = got ? !ok : nf;      // (read but damaged: as good as none, made new)
         return ok;
     }
     bool save_device(const DeviceKey& d) override {
@@ -277,7 +280,10 @@ class MemKeyStore : public KeyStore {
 public:
     bool load_ring(Ring& r) override { return !m_ring.empty() && r.parse(m_ring); }
     bool save_ring(const Ring& r) override { m_ring = r.serialize(); return true; }
-    bool load_device(DeviceKey& d) override { return !m_dev.empty() && parse_device_blob(m_dev, d); }
+    bool load_device(DeviceKey& d, bool& missing) override {
+        missing = m_dev.empty() || !parse_device_blob(m_dev, d);
+        return !missing;
+    }
     bool save_device(const DeviceKey& d) override { m_dev = device_blob(d); return true; }
     void forget() override { m_ring.clear(); m_dev.clear(); }
 private:
@@ -290,9 +296,16 @@ std::unique_ptr<KeyStore> memory_key_store() { return std::make_unique<MemKeySto
 
 DeviceKey device_key(KeyStore& ks) {
     DeviceKey d;
-    if (ks.load_device(d)) return d;
-    d = new_device_key(computer_name());
-    ks.save_device(d);
+    bool missing = false;
+    // a key that's there but can't be read just now (a store that's busy) is tried again: it's
+    // kept, the identity with it. Only one that isn't there (or is damaged) is made new
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (ks.load_device(d, missing)) return d;
+        if (missing) break;
+        Sleep(100);
+    }
+    d = new_device_key(computer_name());      // (still unreadable: this call's own, unsaved)
+    if (missing) ks.save_device(d);
     return d;
 }
 
@@ -1130,9 +1143,10 @@ Result remove_device(Backend& raw, KeyStore& ks, const std::string& deviceId, co
     }
     // the manifest, signed by this device under the new key version: what the removed
     // device signed is taken until now, and not after
+    // (the members before the removal: the removed device's root, written while a member, checks)
     v.me = me;
-    v.members = ring.members;
-    v.removed = ring.removed;
+    v.members = before.members;
+    v.removed = before.removed;
     syncman::resign_root(raw, v, prog);
     hand_over(raw, ring, old, me, prog);
     r = register_device(raw, ring, me, prog);

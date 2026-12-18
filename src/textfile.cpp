@@ -347,9 +347,15 @@ namespace {
 bool write_in_place(const std::wstring& path, const std::string& data) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
+    // the room reserved first: a full disk fails here, with the text as it was
+    LARGE_INTEGER want{}, now{}, zero{};
+    want.QuadPart = (LONGLONG)data.size();
+    bool ok = GetFileSizeEx(h, &now) && (now.QuadPart >= want.QuadPart ||
+              (SetFilePointerEx(h, want, nullptr, FILE_BEGIN) && SetEndOfFile(h)));
+    ok = ok && SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
     DWORD done = 0;
-    bool ok = (data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &done, nullptr) && done == data.size())) &&
-              SetEndOfFile(h) && FlushFileBuffers(h);
+    ok = ok && (data.empty() || (WriteFile(h, data.data(), (DWORD)data.size(), &done, nullptr) && done == data.size())) &&
+         SetEndOfFile(h) && FlushFileBuffers(h);
     DWORD err = GetLastError();
     CloseHandle(h);
     SetLastError(err);
@@ -391,11 +397,15 @@ bool text_file_write(const std::wstring& path, const std::string& data) {
                       ? ReplaceFileW(path.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
                                      nullptr, nullptr)
                       : MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH);
-        if (!ok) {
-            DWORD err = GetLastError();         // (the caller says why)
-            DeleteFileW(tmp.c_str());
-            SetLastError(err);
+        if (ok) return true;
+        DWORD err = GetLastError();             // (the caller says why)
+        // a volume that can't replace (FAT, exFAT, some shares): the new text written in place
+        if (err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION || err == ERROR_INVALID_PARAMETER) {
+            ok = write_in_place(path, data);
+            err = GetLastError();
         }
+        DeleteFileW(tmp.c_str());
+        SetLastError(err);
         return ok;
     }
     if (w == Wrote::Failed || GetLastError() != ERROR_ACCESS_DENIED) return false;

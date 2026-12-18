@@ -1360,6 +1360,13 @@ static HTREEITEM neighbor_folder(HTREEITEM h) {
 // by the shell's verb, which runs on its own and leaves the pane and the list showing
 // a folder that is gone. When the current folder (or one it is in) goes, the folder
 // next to it in the pane opens instead, like a list's selection moving on.
+// the pidls the delete's callback needs. Shared by its copies: freed with the last one, so a
+// delete that never starts (fileops returns early, the callback never runs) doesn't leak them.
+struct DeleteTarget {
+    PIDLIST_ABSOLUTE abs = nullptr, parentAbs = nullptr, next = nullptr;
+    ~DeleteTarget() { CoTaskMemFree(abs); CoTaskMemFree(parentAbs); CoTaskMemFree(next); }
+};
+
 static void delete_node(HTREEITEM h, bool permanent) {
     NodeData* d = node_data(g_tree, h);
     if (!d || d->kind != NodeKind::Folder || pidl_is_desktop(d->abs)) return;
@@ -1368,31 +1375,28 @@ static void delete_node(HTREEITEM h, bool permanent) {
     if (FAILED(bind_parent(d->abs, parent.put(), &child)) || !parent || !child) return;
     SFGAOF a = SFGAO_CANDELETE;
     if (FAILED(parent->GetAttributesOf(1, &child, &a)) || !(a & SFGAO_CANDELETE)) { MessageBeep(MB_ICONASTERISK); return; }
-    PIDLIST_ABSOLUTE abs = pidl_clone(d->abs);
-    PIDLIST_ABSOLUTE parentAbs = pidl_clone(d->abs);
-    ILRemoveLastID(parentAbs);
-    PIDLIST_ABSOLUTE next = nullptr;
-    if (HTREEITEM n = neighbor_folder(h)) next = tree_get_pidl_of_item(n);
-    if (!next) next = pidl_clone(parentAbs);
+    auto t = std::make_shared<DeleteTarget>();
+    t->abs = pidl_clone(d->abs);
+    t->parentAbs = pidl_clone(d->abs);
+    ILRemoveLastID(t->parentAbs);
+    if (HTREEITEM n = neighbor_folder(h)) t->next = tree_get_pidl_of_item(n);
+    if (!t->next) t->next = pidl_clone(t->parentAbs);
 
     PITEMID_CHILD own = pidl_clone_child(child);           // (the node may be gone after the delete)
     // (runs on a thread of its own: the rest once it is over)
-    fileops_delete_items(g_main, parent.get(), { own }, permanent, [abs, parentAbs, next]() mutable {
+    fileops_delete_items(g_main, parent.get(), { own }, permanent, [t]() {
         PaneScope ps(active_pane());
-        bool current = holds_current(abs);
-        bool gone = !pidl_exists(abs);
-        if (perf_on()) perf_event("tree.delete", -1, (current ? 1 : 0) + (gone ? 2 : 0), pidl_folder_path(next).c_str());
+        bool current = holds_current(t->abs);
+        bool gone = !pidl_exists(t->abs);
+        if (perf_on()) perf_event("tree.delete", -1, (current ? 1 : 0) + (gone ? 2 : 0), pidl_folder_path(t->next).c_str());
         // (cancelled at the confirmation, or failed: the folder is still there)
         if (gone && current) {
-            navigate_in_place(next);                     // Back must not lead to the deleted folder
-            next = nullptr;
+            navigate_in_place(t->next);                  // Back must not lead to the deleted folder
+            t->next = nullptr;                           // (adopted)
         } else {
             navigation_refresh();
         }
-        if (next) CoTaskMemFree(next);
-        tree_refresh_node(parentAbs);                    // the node goes; the selection follows the current folder
-        CoTaskMemFree(parentAbs);
-        CoTaskMemFree(abs);
+        tree_refresh_node(t->parentAbs);                 // the node goes; the selection follows the current folder
     });
     CoTaskMemFree(own);
 }

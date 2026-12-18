@@ -19,7 +19,7 @@ std::wstring sync_namespace();           // 8 hex digits: a hash of the settings
 namespace credstore {
 constexpr size_t kMaxBlob = 2560;        // CRED_MAX_CREDENTIAL_BLOB_SIZE
 bool put(const std::wstring& name, const std::vector<uint8_t>& blob);
-bool get(const std::wstring& name, std::vector<uint8_t>& blob);
+bool get(const std::wstring& name, std::vector<uint8_t>& blob, bool* notFound = nullptr);   // notFound: no such entry
 bool put_text(const std::wstring& name, const std::wstring& text);
 std::wstring get_text(const std::wstring& name);
 bool erase(const std::wstring& name);

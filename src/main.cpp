@@ -267,6 +267,7 @@ static void set_nav_pane_visible(bool v) {
     g_treeVisible = v;
     ShowWindow(g_tree, v ? SW_SHOWNA : SW_HIDE);
     layout_relayout();
+    layout_save_soon();
     if (v) tree_sync_to_current();      // (not followed while hidden)
 }
 
@@ -636,8 +637,8 @@ static void tree_context_menu(HWND hwnd, POINT pt) {
 // ------------------------------------------------------------------
 // window proc
 
-// persist the window's place, the panes, the tabs and the settings
-static void save_window_state(HWND hwnd) {
+// the window's place and the panes' sizes into the settings (not written yet)
+static void collect_window_state(HWND hwnd) {
     SplitMode s = settings_splitter();
     s.width = g_splitterX;
     s.widthRight = g_splitterRight;
@@ -662,9 +663,46 @@ static void save_window_state(HWND hwnd) {
         s.winH = (int)(r.bottom - r.top);
     }
     settings_set_splitter(s);
+}
+
+// ------------------------------------------------------------------
+// saved soon after every change (a crash or a killed process loses at most the last
+// moments): the settings tell of each change kept (settings_set_change_hook), the window
+// of its own (a splitter let go, the window moved or sized); one write when it all settles
+
+static const UINT kSaveSoonMs = 1500;
+static DWORD s_uiThread = 0;
+static UINT_PTR s_saveSoonTimer = 0;     // (a thread timer: the player alone, no main window, too)
+static bool s_collecting = false;
+static bool s_windowShown = false;       // (its sizes and moves while being made aren't the user's)
+
+static void CALLBACK save_soon_fire(HWND, UINT, UINT_PTR, DWORD) {
+    if (s_saveSoonTimer) { KillTimer(nullptr, s_saveSoonTimer); s_saveSoonTimer = 0; }
+    if (g_main && IsWindow(g_main)) {
+        s_collecting = true;             // (its own changes don't start the wait again)
+        collect_window_state(g_main);
+        s_collecting = false;
+    }
+    // not written (the file held by a scanner a moment): the next change, or the periodic
+    // save, tries again
+    if (settings_dirty()) settings_save_all();
+}
+
+void layout_save_soon() {
+    if (s_collecting || !s_uiThread || GetCurrentThreadId() != s_uiThread) return;
+    if (s_saveSoonTimer) KillTimer(nullptr, s_saveSoonTimer);
+    s_saveSoonTimer = SetTimer(nullptr, 0, kSaveSoonMs, save_soon_fire);
+}
+
+// persist the window's place, the panes, the tabs and the settings (closing, or the session ends)
+static void save_window_state(HWND hwnd) {
+    if (s_saveSoonTimer) { KillTimer(nullptr, s_saveSoonTimer); s_saveSoonTimer = 0; }
+    s_collecting = true;
+    collect_window_state(hwnd);
+    s_collecting = false;
     tabs_persist_now();
     // a scanner or sync client can hold the file a moment: a few tries, not the session's changes lost
-    for (int attempt = 0; attempt < 5 && !settings_save_all(); ++attempt) Sleep(200);
+    for (int attempt = 0; attempt < 5 && !settings_save_all(true); ++attempt) Sleep(200);
 }
 
 // the theme this window shows (the media player's window may read a change first)
@@ -775,7 +813,12 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout_resize(hwnd, LOWORD(lp), HIWORD(lp));
             InvalidateRect(hwnd, nullptr, FALSE);
             status_update();
+            if (s_windowShown) layout_save_soon();     // (maximized, restored, snapped: the place to come back to)
             return 0;
+        case WM_MOVE:
+        case WM_EXITSIZEMOVE:
+            if (s_windowShown) layout_save_soon();
+            break;
         case WM_GETMINMAXINFO: {
             auto* mm = (MINMAXINFO*)lp;
             mm->ptMinTrackSize = { S(500), S(360) };
@@ -865,9 +908,14 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_LBUTTONUP:
-            if (s_dragKind != DragKind::None) { s_dragKind = DragKind::None; ReleaseCapture(); }
+            if (s_dragKind != DragKind::None) {
+                s_dragKind = DragKind::None;
+                ReleaseCapture();
+                layout_save_soon();         // (the splitter let go where the user wants it)
+            }
             break;
         case WM_CAPTURECHANGED:
+            if (s_dragKind != DragKind::None) layout_save_soon();   // (a drag cut short: kept where it got to)
             s_dragKind = DragKind::None;
             break;
         case WM_MOUSEMOVE:
@@ -1015,6 +1063,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     perf_event("theme");
 
     settings_load_all();
+    s_uiThread = GetCurrentThreadId();
+    settings_set_change_hook(layout_save_soon);     // (every change written soon: a crash loses none)
     for (Pane& p : g_panes) {
         PaneScope ps(&p);
         p.view = settings_default_view();
@@ -1210,7 +1260,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
     cloak = FALSE;
     DwmSetWindowAttribute(wnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
     perf_event("window.shown");
-    dnd_register_sources();         // (~4 ms: once the window is on screen)
+    s_windowShown = true;
+    dnd_register_sources();        // (~4 ms: once the window is on screen)
     screenshot_init();              // Alt+Q
     std::thread(assoc_follow_exe).detach();     // (the media types registered: by an exe since moved?)
     std::thread(sync_agent_ensure_running).detach();    // (sync folders: their agent, when it isn't running)

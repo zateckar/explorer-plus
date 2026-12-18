@@ -43,6 +43,7 @@ public:
         out = {};
         out.full = true;
         if (GetFileAttributesW(full(L"").c_str()) == INVALID_FILE_ATTRIBUTES) return Result::fail(Status::Offline, L"The storage folder can't be reached.");
+        sweep_tmp();
         if (!walk(L"", out.upserts, p)) return Result::fail(Status::Offline, L"The storage folder couldn't be listed.");
         return {};
     }
@@ -150,6 +151,20 @@ private:
         file_identity(h, s, m, id);
         CloseHandle(h);
         return rev_of(s, m, id);
+    }
+    // uploads a crash left in the temp folder: an hour old (a live upload is younger). Never
+    // listed, so nothing else would ever take them away.
+    void sweep_tmp() {
+        std::wstring dir = full(L".~ep-tmp");
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (f == INVALID_HANDLE_VALUE) return;
+        uint64_t hourAgo = now_ft() - 3600ull * 10000000;
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && ft64(fd.ftLastWriteTime) < hourAgo)
+                DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
     }
     // folders that only held what was just removed go too (they exist through their files)
     void prune(RelPath dir) {

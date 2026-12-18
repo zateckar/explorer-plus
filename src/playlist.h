@@ -26,6 +26,9 @@ public:
     int index_of(unsigned id) const;                     // -1: not (any more) in the queue
     int first() const;                                   // the first to play (shuffled: a random one), -1: empty
     void set_current(int i);
+    // the user's own pick (a row played, the file a queue opened with): set_current, and
+    // shuffled, the ones it jumped over in the play order still play after it
+    void pick(int i);
 
     void replace(const std::vector<std::wstring>& paths);     // current: the first
     int append(const std::vector<std::wstring>& paths);       // index of the first one added

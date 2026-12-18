@@ -1470,6 +1470,37 @@ bool format_xml(const std::wstring& in, std::wstring& out, size_t* errorAt) {
         nodes.push_back({ close ? Close : in[j - 1] == L'/' ? Empty : Open, i, j + 1, name });
         i = j + 1;
     }
+    // an element whose whitespace is its text (xml:space="preserve", or text mixed with elements)
+    // is kept as written: a re-indent would change what it says
+    const size_t none = std::wstring::npos;
+    std::vector<size_t> match(nodes.size(), none);      // the end tag of each start tag
+    {
+        std::vector<size_t> pending;
+        for (size_t k = 0; k < nodes.size(); ++k) {
+            if (nodes[k].kind == Open) pending.push_back(k);
+            else if (nodes[k].kind == Close && !pending.empty()) { match[pending.back()] = k; pending.pop_back(); }
+        }
+    }
+    auto blank = [&](const Node& nd) {
+        for (size_t p = nd.a; p < nd.b; ++p) if (!ws(in[p])) return false;
+        return true;
+    };
+    std::vector<bool> kept(nodes.size(), false);
+    for (size_t k = 0; k < nodes.size(); ++k) {
+        if (nodes[k].kind != Open || match[k] == none) continue;
+        std::wstring tag = in.substr(nodes[k].a, nodes[k].b - nodes[k].a);
+        if (tag.find(L"xml:space") != none && tag.find(L"preserve") != none) { kept[k] = true; continue; }
+        // its own text and elements (not those inside them)
+        bool text = false, elements = false;
+        for (size_t j = k + 1; j < match[k];) {
+            const Node& c = nodes[j];
+            if (c.kind == Open && match[j] != none) { elements = true; j = match[j] + 1; continue; }
+            if (c.kind == Empty) elements = true;
+            if (c.kind == Text && !blank(c)) text = true;
+            ++j;
+        }
+        kept[k] = text && elements;
+    }
     out.clear();
     out.reserve(in.size() + in.size() / 4);
     std::vector<size_t> open;                           // nodes[] of the elements open
@@ -1493,6 +1524,15 @@ bool format_xml(const std::wstring& in, std::wstring& out, size_t* errorAt) {
                 break;
             }
             case Open: {
+                if (kept[k]) {
+                    // from its start tag to its end tag as written (on the line of its start tag)
+                    const Node& c = nodes[match[k]];
+                    if (c.name != nd.name) return fail(c.a);
+                    line(nd.a, nd.b);
+                    out.append(in, nd.b, c.b - nd.b);
+                    k = match[k];
+                    break;
+                }
                 // <a>text</a> and <a></a>: on one line
                 if (k + 2 < nodes.size() && nodes[k + 1].kind == Text && nodes[k + 2].kind == Close && nodes[k + 2].name == nd.name) {
                     auto [a, b] = trimmed(nodes[k + 1]);

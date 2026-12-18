@@ -445,7 +445,8 @@ void foldersizes_start(const std::unordered_set<std::wstring>* keys, SizeReuse r
     if (fsDir && dir.back() != L'\\') dir += L'\\';
     // a listing complete: watch what is inside its folders (a plain folder on an internal disk)
     if (!keys) {
-        if (fsDir && dir[1] == L':' && path_on_internal_drive(dir)) deep_start(dir);
+        // (not a drive's root: a subtree watch of a whole disk reports too much; F5 still counts)
+        if (fsDir && dir[1] == L':' && dir.size() > 3 && path_on_internal_drive(dir)) deep_start(dir);
         else deep_stop();
     }
     auto w = std::make_shared<Walk>();

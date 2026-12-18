@@ -19,7 +19,9 @@ ColumnSet columns_for_folder(PCIDLIST_ABSOLUTE folder);   // persisted set or em
 bool columns_can_apply_to_all();               // the current folder is a file-system folder
 void columns_set_default_from_current();
 void columns_forget_default();
-void columns_apply(const ColumnSet& cols);     // rebuild the header when the set changed
+// rebuild the header when the set changed; keepWidths: a listing's own copy of the set, taken
+// when it started (the same columns: the widths shown stay, the user may have set them since)
+void columns_apply(const ColumnSet& cols, bool keepWidths = false);
 const wchar_t* columns_text(const Item* it, int subItem);   // LVN_GETDISPINFO
 const UINT* columns_tile_lines(UINT* count);   // tile view: type + size sub-items
 int  columns_sort_display_index();             // header column showing the sort arrow

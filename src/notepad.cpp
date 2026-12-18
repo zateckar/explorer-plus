@@ -202,7 +202,8 @@ ULONGLONG write_time(const std::wstring& path) {
 // what saving a file as read would change in it (empty: nothing)
 std::wstring caveat_of(const Tab& t) {
     std::wstring s;
-    if (t.lossy) s += std::wstring(L"Some bytes of this file aren't text in its encoding (") + encoding_name(t.enc) + L"): saving changes them.\n";
+    // (no encoding named: the encoding may have been changed since, the bytes are lost either way)
+    if (t.lossy) s += L"Some bytes of this file aren't text in its encoding: saving changes them.\n";
     if (t.mixedEol) s += std::wstring(L"This file mixes line endings: saving makes them all ") + line_ending_name(t.eol) + L".\n";
     return s;
 }
@@ -1292,7 +1293,21 @@ bool close_tab(Notepad& n, int i) {
 // ------------------------------------------------------------------
 // opening and saving
 // ------------------------------------------------------------------
-bool same_file(const std::wstring& a, const std::wstring& b) { return !a.empty() && lstrcmpiW(a.c_str(), b.c_str()) == 0; }
+// the same file under another name too (a short name, a mapped drive, a link): by its identity
+bool same_file(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    if (lstrcmpiW(a.c_str(), b.c_str()) == 0) return true;
+    auto identity = [](const std::wstring& p, BY_HANDLE_FILE_INFORMATION& fi) {
+        HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = GetFileInformationByHandle(h, &fi) != FALSE;
+        CloseHandle(h);
+        return ok;
+    };
+    BY_HANDLE_FILE_INFORMATION x{}, y{};
+    if (!identity(a, x) || !identity(b, y)) return false;
+    return x.dwVolumeSerialNumber == y.dwVolumeSerialNumber && x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
 
 // what open_path couldn't open, all in one box (call with the window on screen)
 void report_failed(Notepad& n) {
@@ -1447,7 +1462,11 @@ bool save(Notepad& n, Tab& t, bool as) {
     bool bom = enc == t.enc ? t.bom : true;     // (another encoding chosen: with its BOM)
     std::string bytes = text_encode(text, enc, t.eol, &lossy, bom);
     if (lossy) {
-        int r = MessageBoxW(n.wnd, L"Some characters can't be saved in ANSI and would be lost.\n\nSave as UTF-8 instead?",
+        int r = MessageBoxW(n.wnd,
+                            L"Some characters can't be saved in ANSI.\n\n"
+                            L"Yes: save as UTF-8 instead.\n"
+                            L"No: save as ANSI anyway; those characters become \"?\".\n"
+                            L"Cancel: don't save.",
                             L"Notepad", MB_YESNOCANCEL | MB_ICONWARNING);
         if (r == IDCANCEL) return false;
         if (r == IDYES) {
@@ -2410,6 +2429,12 @@ void command(Notepad& n, UINT id) {
     HWND e = t ? t->edit : nullptr;
     if (id >= CMD_ENC && id < CMD_ENC + (UINT)TextEncoding::Count) {
         if (t && t->enc != (TextEncoding)(id - CMD_ENC)) {
+            // a file's text is kept as read: a wrong reading would be saved for good in the new encoding
+            if (!t->path.empty() &&
+                MessageBoxW(n.wnd, L"The text stays as it was read. If the file was read in the wrong encoding, "
+                                   L"the wrong characters are saved for good.\n\nChange the encoding?",
+                            L"Notepad", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
+                return;
             t->enc = (TextEncoding)(id - CMD_ENC);
             t->bom = true;                  // (chosen: with its BOM)
             set_dirty(n, *t, true);

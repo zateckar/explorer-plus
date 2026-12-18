@@ -503,8 +503,9 @@ private:
         json::Value cv;
         if (!json::parse(c.body, cv) || cv["treeId"].str().size() != 40) return Result::fail(Status::Fatal, L"Azure DevOps gave an unreadable commit.");
         MemorySink sink;
-        sink.limit = 1u << 30;
+        sink.limit = 256u << 20;         // (the parsed DOM is several times the JSON: a bigger tree is refused)
         http::Response t = call("GET", L"/trees/" + from_utf8(cv["treeId"].str()) + L"?recursive=true", p, nullptr, &sink, 300000);
+        if (t.sinkStopped) return Result::fail(Status::TooLarge, L"The repository's file list is too big to read here.");
         if (t.status != 200) return failure(t, L"Listing the files");
         json::Value tv;
         if (!json::parse(std::string_view((const char*)sink.data.data(), sink.data.size()), tv))

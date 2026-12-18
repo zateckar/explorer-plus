@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 
 // One pair's sync engine (docs/sync-plan.md, "Executor"): a pass lists both sides, plans
@@ -103,6 +104,9 @@ private:
     std::unique_ptr<Backend> m_backend;
     StateStore& m_state;
     syncpath::Ignore m_ignore;
+    // the .syncignore's lines as last read whole (nullopt: never read yet); a pass that can't
+    // read it uses these rather than none (else the files it leaves out would be uploaded)
+    std::optional<std::wstring> m_ignoreText;
     mutable std::mutex m_mx;            // guards the status below
     EngineStatus m_status;
     std::set<std::wstring> m_active;    // keys being transferred now

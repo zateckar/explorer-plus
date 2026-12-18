@@ -251,6 +251,9 @@ void Engine::hash_changed(Ctx& c, LocalMap& local) {
         if (h == INVALID_HANDLE_VALUE) { l.busy = true; continue; }
         uint64_t size = 0, mtime = 0, id = 0, got = 0;
         bool ok = file_identity(h, size, mtime, id) && hash_handle(h, l.hash, &got) && got == size;
+        // (a writer may have had it open meanwhile: the same size and time after the read says it didn't)
+        uint64_t size2 = 0, mtime2 = 0, id2 = 0;
+        if (ok) ok = file_identity(h, size2, mtime2, id2) && size2 == size && mtime2 == mtime;
         CloseHandle(h);
         if (!ok || size != l.size || mtime != l.mtime) { l.busy = true; continue; }
         l.hashed = true;
@@ -469,11 +472,16 @@ Result Engine::do_upload(Ctx& c, const Action& a) {
     FileSource src(h);
     RemoteEntry out;
     Result r = m_backend->upload(a.path, src, meta, a.expectedRev, out, c.prog);
+    // written while it went up (a writer that shares the file): the base keeps the hash and time
+    // hashed before, so the next pass sees the file as changed and uploads it again
+    uint64_t size2 = 0, mtime2 = 0, id2 = 0;
+    bool still = file_identity(h, size2, mtime2, id2) && size2 == size && mtime2 == mtime;
     CloseHandle(h);
     if (!r.ok()) {
         if (r.st == Status::PreconditionFailed) { std::lock_guard<std::mutex> lk(c.mx); c.rep.again = true; }
         return r;
     }
+    if (!still) { std::lock_guard<std::mutex> lk(c.mx); c.rep.again = true; }
     BaseEntry e;
     e.path = a.path;
     e.size = l.size; e.mtime = l.mtime; e.fileId = l.fileId ? l.fileId : id;
@@ -630,7 +638,17 @@ Result Engine::do_conflict(Ctx& c, const Action& a) {
     e.rev = ri->rev;
     // the same content on both sides: nothing to keep twice
     ContentHash rh;
-    bool peeked = m_backend->peek_hash(e, rh, c.prog).ok();
+    Result pk = m_backend->peek_hash(e, rh, c.prog);
+    bool peeked = pk.ok();
+    // a look that failed (offline, the store changed under it): no telling what the store holds,
+    // so no conflict copy; the next pass decides. (Unsupported: a store that can't say, as before)
+    // (changed under it: another pass now; else - offline, locked, damaged - what failed, shown)
+    if (!peeked && pk.st != Status::Unsupported) {
+        if (pk.st != Status::PreconditionFailed && pk.st != Status::NotFound) return pk;
+        std::lock_guard<std::mutex> lk(c.mx);
+        c.rep.again = true;
+        return Result::fail(Status::PreconditionFailed, pk.message);
+    }
     if (peeked && l.hashed && rh == m_backend->hash_of_local(l.hash)) {
         c.log("adopt", a.path);
         RemoteItem r = *ri;
@@ -709,6 +727,9 @@ Result Engine::run_local_phase(Ctx& c, std::vector<Action>& acts) {
         flush_downloads();
         switch (a.act) {
             case Act::Forget:
+                // gone on both sides: a problem left about it (a folder that couldn't be removed
+                // here, since removed) is over too
+                { std::lock_guard<std::mutex> lk(m_mx); m_errors.erase(k); }
                 c.record([this, k] { m_state.erase_base(k); });
                 break;
             case Act::Refresh: {
@@ -799,10 +820,20 @@ Result Engine::run_local_phase(Ctx& c, std::vector<Action>& acts) {
                 } else problem(a.path, L"The file couldn't be moved to the Recycle Bin.");
                 break;
             }
-            case Act::RmdirLocal:
-                if (RemoveDirectoryW(full(a.path).c_str())) { c.log("rmdir-local", a.path); ++c.rep.dirs; }
-                c.record([this, k] { m_state.erase_base(k); });
+            case Act::RmdirLocal: {
+                // gone from the store: removed here too. Forgotten only when it is gone (a folder
+                // left behind - files sync leaves out, Thumbs.db, desktop.ini - would otherwise
+                // count as new next pass and come back in the store, and on every device)
+                DWORD e = RemoveDirectoryW(full(a.path).c_str()) ? ERROR_SUCCESS : GetLastError();
+                if (e == ERROR_SUCCESS) { c.log("rmdir-local", a.path); ++c.rep.dirs; }
+                if (e == ERROR_SUCCESS || e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+                    c.record([this, k] { m_state.erase_base(k); });
+                else if (e == ERROR_DIR_NOT_EMPTY)
+                    problem(a.path, L"The folder was deleted on another device, but here it still holds files "
+                                    L"sync leaves out. Delete or move them, and the folder goes too.");
+                else problem(a.path, L"The folder was deleted on another device but couldn't be removed here.");
                 break;
+            }
             default: break;
         }
         { std::lock_guard<std::mutex> lk(m_mx); m_pending.erase(k); }
@@ -985,15 +1016,51 @@ PassReport Engine::pass(Progress& prog) {
     // rules: built-in, the folder's .syncignore, folders left out
     syncpath::Ignore ignore;
     {
-        std::string text;
-        HANDLE h = CreateFileW(full(m_opt.ignoreFile).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            char buf[65536];
-            DWORD got = 0;
-            if (ReadFile(h, buf, sizeof(buf), &got, nullptr)) text.assign(buf, got);
+        // read whole (any size an editor makes), UTF-8 with or without a BOM, or UTF-16 as
+        // PowerShell and Notepad write it. Not there: no rules of the user's. There but not
+        // readable this moment (an editor saving it, a scanner): the rules read last time;
+        // none read yet: no pass (the files it leaves out must not be uploaded meanwhile)
+        std::optional<std::wstring> text;
+        HANDLE h = CreateFileW(full(m_opt.ignoreFile).c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) text = std::wstring();
+        } else {
+            std::string raw;
+            LARGE_INTEGER size{};
+            bool ok = GetFileSizeEx(h, &size) && size.QuadPart <= 16 * 1024 * 1024;
+            if (ok) {
+                raw.resize((size_t)size.QuadPart);
+                DWORD got = 0;
+                size_t at = 0;
+                while (ok && at < raw.size()) {
+                    ok = ReadFile(h, raw.data() + at, (DWORD)std::min<size_t>(raw.size() - at, 1 << 20), &got, nullptr) && got;
+                    at += got;
+                }
+            }
             CloseHandle(h);
-            ignore.add_lines(from_utf8(text));
+            if (ok) {
+                auto bytes = [&](size_t i) { return (unsigned char)raw[i]; };
+                if (raw.size() >= 2 && ((bytes(0) == 0xFF && bytes(1) == 0xFE) || (bytes(0) == 0xFE && bytes(1) == 0xFF))) {
+                    bool be = bytes(0) == 0xFE;
+                    std::wstring w;
+                    for (size_t i = 2; i + 1 < raw.size(); i += 2)
+                        w += (wchar_t)(be ? bytes(i) << 8 | bytes(i + 1) : bytes(i + 1) << 8 | bytes(i));
+                    text = w;
+                } else {
+                    if (raw.size() >= 3 && bytes(0) == 0xEF && bytes(1) == 0xBB && bytes(2) == 0xBF) raw.erase(0, 3);
+                    text = from_utf8(raw);
+                }
+            }
         }
+        if (text) m_ignoreText = text;
+        else if (!m_ignoreText) {
+            rep.result = Result::fail(Status::Fatal, L"The folder's .syncignore couldn't be read; syncing waits for it.");
+            set_state(PairState::Error, rep.result.message);
+            return rep;
+        }
+        ignore.add_lines(*m_ignoreText);
     }
     for (auto& x : m_opt.excluded) ignore.add_excluded_folder(x);
     { std::lock_guard<std::mutex> lk(m_mx); m_ignore = ignore; }
@@ -1050,6 +1117,12 @@ PassReport Engine::pass(Progress& prog) {
         for (auto& [k, it] : m_state.remote_all()) {
             if (hidden(it.path, it.isDir) || frozen(k)) continue;
             if (!syncpath::windows_valid_path(it.path)) { found[k] = L"Windows can't hold this name."; continue; }
+            // decomposed (a Mac's upload): the local copy would come back composed, which the
+            // store never matches, so it's neither downloaded nor deleted (as a local one)
+            if (syncpath::nfc(it.path) != it.path) {
+                found[k] = L"The name's accents are stored decomposed (as a Mac writes them): not synced.";
+                continue;
+            }
             remote[k] = it;
         }
         // base items left out by the rules are forgotten: brought back in, the two sides meet

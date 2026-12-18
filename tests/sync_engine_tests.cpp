@@ -280,6 +280,46 @@ static void engine_scenarios(bool tx) {
     a.sync(); b.sync(); a.sync();
     CHECK(!tu::exists(b.root, L"gone"));
     CHECK(same(a, b));
+    // ... but on B it still holds a file sync leaves out: B keeps it and says so, and the
+    // folder doesn't come back in the store (nor then on A, and every other device)
+    tu::write(a.root, L"left/x.txt", "x");
+    a.sync(); b.sync();
+    tu::write(b.root, L"left/Thumbs.db", "ignored");
+    tu::remove(a.root, L"left");
+    a.sync(); b.sync(); b.sync(); a.sync();
+    CHECK(tu::exists(b.root, L"left/Thumbs.db"));
+    CHECK(!tu::exists(a.root, L"left"));
+    {
+        auto pr = b.eng->status().problems;
+        CHECK(std::any_of(pr.begin(), pr.end(), [](auto& p) { return p.first.find(L"left") != std::wstring::npos; }));
+    }
+    tu::remove(b.root, L"left");                    // the leftovers gone: so is the problem
+    b.sync(); a.sync();
+    CHECK(b.eng->status().problems.empty());
+    CHECK(same(a, b));
+    // .syncignore: with a BOM, as UTF-16 (PowerShell's Out-File), and held open by an editor
+    // for a pass (the rules read before hold: the files it leaves out stay here)
+    tu::write(a.root, L".syncignore", "\xEF\xBB\xBF" "secret1/\n");
+    tu::write(a.root, L"secret1/k.txt", "k1");
+    a.sync(); b.sync();
+    CHECK(!tu::exists(b.root, L"secret1/k.txt"));
+    tu::write(a.root, L".syncignore", std::string("\xFF\xFE" "s\0e\0c\0r\0e\0t\0" "2\0/\0\n\0", 20));
+    tu::write(a.root, L"secret2/k.txt", "k2");
+    a.sync(); b.sync();
+    CHECK(!tu::exists(b.root, L"secret2/k.txt"));
+    {
+        HANDLE held = CreateFileW((a.root + L"\\.syncignore").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, 0, nullptr);
+        CHECK(held != INVALID_HANDLE_VALUE);
+        a.sync(); b.sync();
+        CHECK(!tu::exists(b.root, L"secret2/k.txt"));
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    }
+    tu::remove(a.root, L".syncignore");
+    tu::remove(a.root, L"secret1");
+    tu::remove(a.root, L"secret2");
+    a.sync(); b.sync(); a.sync();
+    CHECK(same(a, b));
     // restart: the state comes back from disk, nothing to do
     b.open();
     r = b.sync();
@@ -625,6 +665,39 @@ static void engine_robustness() {
     SetFileTime(h, nullptr, nullptr, &fa.ftLastWriteTime);
     CloseHandle(h);
     CHECK(a.sync().result.ok() && b.sync().result.ok() && tu::read(b.root, L"tick.txt") == "tick 2");
+
+    // a decomposed name in the store (a Mac's upload): not downloaded, not deleted, reported
+    {
+        FakeStore::Obj o;
+        o.data = std::vector<uint8_t>{ 'n', 'f', 'd' };
+        o.rev = "nfd1";
+        store->objs[L"Cafe\x0301.txt"] = o;
+        ++store->gen;
+        CHECK(b.sync().result.ok() && a.sync().result.ok());
+        CHECK(!tu::exists(b.root, L"Cafe\x0301.txt") && !tu::exists(b.root, L"Caf\x00E9.txt"));
+        CHECK(store->objs.count(L"Cafe\x0301.txt") == 1);
+        CHECK(has_problem(b, L"cafe\x0301.txt", L"decomposed"));
+    }
+
+    // a file another program holds open for writing still syncs (a log, an open document)
+    tu::write(a.root, L"held.txt", "held");
+    HANDLE held = CreateFileW((a.root + L"\\held.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    CHECK(a.sync().result.ok() && store->objs.count(L"held.txt") == 1);
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    CHECK(b.sync().result.ok() && tu::read(b.root, L"held.txt") == "held");
+
+    // the same name deleted twice in a moment: both copies in the trash, neither over the other
+    std::wstring tr = tu::temp_root(L"ra-trash2");
+    tu::write(a.root, L"twice.txt", "first");
+    CHECK(recycle(a.root + L"\\twice.txt", tr, L"twice.txt"));
+    tu::write(a.root, L"twice.txt", "second");
+    CHECK(recycle(a.root + L"\\twice.txt", tr, L"twice.txt"));
+    int firsts = 0, seconds = 0;
+    for (auto& [p, v] : tu::tree(tr)) { if (v == "first") ++firsts; if (v == "second") ++seconds; }
+    CHECK(firsts == 1 && seconds == 1);
+    tu::rmrf(tr);
 }
 
 // a folder's badge, the sync folder's root too, is the worst of what's inside it: an error

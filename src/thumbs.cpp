@@ -21,6 +21,7 @@ struct ThumbReq {
     int px = 96;
     int extra = 1;
     PIDLIST_ABSOLUTE abs = nullptr;   // owned
+    int row = -1;                     // the row it was asked for (a hint: the list may have moved)
 };
 struct ThumbResult {
     int pane;
@@ -28,6 +29,7 @@ struct ThumbResult {
     ULONGLONG sig;
     int extra;
     HBITMAP hbm;                   // px*px 32bpp, owned
+    int row;
 };
 
 static std::mutex s_qMx;
@@ -94,7 +96,7 @@ static void pool_worker(std::shared_ptr<Worker> w) {
         {
             std::unique_lock<std::mutex> lk(s_qMx);
             s_qCv.wait(lk, [&] { return !s_queue.empty() || w->retired; });
-            if (w->retired) return;
+            if (w->retired) { --s_threads; return; }     // (it ends: its slot is free again)
             r = s_queue.back();            // newest first
             s_queue.pop_back();
             w->since = std::max<ULONGLONG>(1, GetTickCount64());
@@ -113,7 +115,7 @@ static void pool_worker(std::shared_ptr<Worker> w) {
         }
         CoTaskMemFree(r->abs);
         if (r->opId == s_opId[r->pane].load())
-            post_async(apply_result, new ThumbResult{ r->pane, r->opId, r->sig, r->extra, hbm });
+            post_async(apply_result, new ThumbResult{ r->pane, r->opId, r->sig, r->extra, hbm, r->row });
         else if (hbm)
             DeleteObject(hbm);
         delete r;
@@ -228,7 +230,7 @@ void thumb_keep_for_refresh(size_t kept) {
 }
 
 // Called with g_pane->itemsMx held (from LVN_GETDISPINFO).
-void thumb_get_or_request(Item* it, int, int* outImageIndex) {
+void thumb_get_or_request(Item* it, int row, int* outImageIndex) {
     *outImageIndex = -1;
     int extra = g_pane->view.thumbsExtra;
     if (!it || !extra) return;
@@ -241,6 +243,7 @@ void thumb_get_or_request(Item* it, int, int* outImageIndex) {
     r->sig = it->sig;
     r->px = thumb_px(extra);
     r->extra = extra;
+    r->row = row;
     r->abs = ILCombine(g_pane->current, it->pidl);
     if (!r->abs) { delete r; it->thumbReady.store(0); return; }
     enqueue(r);
@@ -268,13 +271,17 @@ static void apply_result(void* payload) {
     int row = -1;
     {
         std::lock_guard<std::mutex> lk(g_pane->itemsMx);
-        for (size_t i = 0; i < g_pane->items.size(); ++i) {
-            if (g_pane->items[i]->sig != m->sig) continue;
-            row = (int)i;
+        // the row it was asked for first (a scan of every row per thumbnail is quadratic)
+        size_t hint = m->row >= 0 ? (size_t)m->row : g_pane->items.size();
+        size_t found = g_pane->items.size();
+        if (hint < g_pane->items.size() && g_pane->items[hint]->sig == m->sig) found = hint;
+        for (size_t i = 0; found == g_pane->items.size() && i < g_pane->items.size(); ++i)
+            if (g_pane->items[i]->sig == m->sig) found = i;
+        if (found < g_pane->items.size()) {
+            row = (int)found;
             int imgIndex = m->hbm && il ? ImageList_Add(il, m->hbm, nullptr) : -1;
-            if (imgIndex >= 0) { g_pane->items[i]->thumbIndex = imgIndex; g_pane->items[i]->thumbReady.store(2); }
+            if (imgIndex >= 0) { g_pane->items[found]->thumbIndex = imgIndex; g_pane->items[found]->thumbReady.store(2); }
             // failure: leave "queued" so we don't retry forever; the row keeps its icon
-            break;
         }
     }
     if (m->hbm) DeleteObject(m->hbm);

@@ -106,7 +106,8 @@ template <class F> static bool with_clipboard_retry(F attempt) {
 bool fileops_copy_paths(const std::vector<PCIDLIST_ABSOLUTE>& items) {
     std::wstring text;
     for (PCIDLIST_ABSOLUTE abs : items) {
-        std::wstring s = pidl_folder_path(abs);
+        // (a file-system path only: a virtual item's parsing name is no path to copy)
+        std::wstring s = pidl_fs_path(abs);
         if (s.empty()) continue;
         if (!text.empty()) text += L"\r\n";
         text += L"\"" + s + L"\"";

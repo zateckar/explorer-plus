@@ -30,6 +30,19 @@ void PlayQueue::set_current(int i) {
     m_current = i >= 0 && i < size() ? i : -1;
 }
 
+void PlayQueue::pick(int i) {
+    int old = m_current;
+    set_current(i);
+    if (!m_shuffle || m_current < 0) return;
+    // shuffled, and picked further on: it moves to the front of the entries still to come (after
+    // the one that was playing; none: the very front), so the ones it jumped over aren't skipped.
+    // Back (a played one picked) changes nothing: what follows plays anyway
+    int q = order_pos(m_current), at = (old >= 0 ? order_pos(old) : -1) + 1;
+    if (q <= at) return;
+    m_order.erase(m_order.begin() + q);
+    m_order.insert(m_order.begin() + at, m_current);
+}
+
 void PlayQueue::replace(const std::vector<std::wstring>& paths) {
     m_entries.clear();
     for (auto& p : paths) {
@@ -319,16 +332,22 @@ static std::wstring normalize(const std::wstring& p) {
 static std::wstring percent_decode(const std::wstring& s) {
     if (s.find(L'%') == std::wstring::npos) return s;
     std::string bytes;
-    for (size_t i = 0; i < s.size(); ++i) {
+    for (size_t i = 0; i < s.size();) {
         if (s[i] == L'%' && i + 2 < s.size() && iswxdigit(s[i + 1]) && iswxdigit(s[i + 2])) {
             bytes += (char)std::stoi(s.substr(i + 1, 2), nullptr, 16);
-            i += 2;
-        } else {
-            WCHAR w[2] = { s[i], 0 };
-            char b[8];
-            int n = WideCharToMultiByte(CP_UTF8, 0, w, 1, b, sizeof(b), nullptr, nullptr);
-            bytes.append(b, (size_t)std::max(0, n));
+            i += 3;
+            continue;
         }
+        // the text up to the next escape converted as one: a surrogate pair is split by no call
+        size_t j = s.find(L'%', i + 1);
+        if (j == std::wstring::npos) j = s.size();
+        int n = WideCharToMultiByte(CP_UTF8, 0, s.data() + i, (int)(j - i), nullptr, 0, nullptr, nullptr);
+        if (n > 0) {
+            std::string b((size_t)n, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, s.data() + i, (int)(j - i), b.data(), n, nullptr, nullptr);
+            bytes += b;
+        }
+        i = j;
     }
     int n = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
     std::wstring out((size_t)std::max(0, n), L'\0');
@@ -697,7 +716,7 @@ std::wstring player_session_serialize(const PlayerSession& s) {
     for (size_t i = 0; i < s.queues.size(); ++i) {
         const QueueState& q = s.queues[i];
         KeyValues kv;
-        kv.push_back({ L"name", L"\"" + q.name + L"\"" });      // (quoted: blanks at its ends kept)
+        kv.push_back({ L"name", q.name });      // (ini_serialize quotes it where blanks at its ends need that)
         kv.push_back({ L"current", std::to_wstring(q.current) });
         kv.reserve(q.entries.size() + 2);
         for (size_t k = 0; k < q.entries.size(); ++k) {

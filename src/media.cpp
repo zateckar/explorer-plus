@@ -43,7 +43,8 @@ static struct {
     HRESULT (WINAPI* CreateVideoRendererActivate)(HWND, IMFActivate**);
     HRESULT (WINAPI* GetService)(IUnknown*, REFGUID, REFIID, LPVOID*);
 } s_mf;
-static int s_loaded = 0;            // 0 not tried, 1 ready, -1 unavailable
+static std::atomic<int> s_loaded{ 0 };   // 0 not tried, 1 ready, -1 unavailable (read by the loudness workers too)
+static std::mutex s_loadMx;              // the first load: from the UI or a worker, one at a time
 static std::wstring s_why;
 
 template <class F> static bool proc(HMODULE m, const char* name, F& out) {
@@ -52,6 +53,7 @@ template <class F> static bool proc(HMODULE m, const char* name, F& out) {
 }
 
 bool media_available(std::wstring* why) {
+    std::lock_guard<std::mutex> lk(s_loadMx);
     if (!s_loaded) {
         s_loaded = -1;
         HMODULE plat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -523,7 +525,8 @@ bool MediaPlayer::open_mci(const std::wstring& path, bool play, LONGLONG startAt
     std::wstring element = cd ? path.substr(0, 2) : path;
     if (!cd && element.size() >= MAX_PATH) {        // (MCI's paths are MAX_PATH at most)
         WCHAR s[MAX_PATH];
-        if (GetShortPathNameW(path.c_str(), s, MAX_PATH)) element = s;
+        DWORD sn = GetShortPathNameW(path.c_str(), s, MAX_PATH);     // (at MAX_PATH or more: s not filled)
+        if (sn && sn < MAX_PATH) element = s;
     }
     MCI_OPEN_PARMSW op{};
     op.lpstrDeviceType = cd ? L"cdaudio" : L"sequencer";

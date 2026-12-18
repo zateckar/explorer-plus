@@ -255,7 +255,7 @@ public:
         if (!peffect) return E_INVALIDARG;
         if (m_helper) { POINT p{ pt.x, pt.y }; m_helper->Drop(pdo, &p, *peffect); }
         DWORD allowed = *peffect;
-        retarget(pt, m_keys, peffect);
+        retarget(pt, keys, peffect);             // (the keys now, not the last hover's)
         HRESULT hr = S_OK;
         if (m_target) {
             DWORD eff = allowed;

@@ -82,11 +82,20 @@ IniDoc ini_parse(const std::wstring& text) {
     return d;
 }
 
+// a value the parse would change (blanks at an end are trimmed, quotes around it dropped)
+// is written in quotes, so it reads back as it was
+static std::wstring quoted_if_needed(const std::wstring& v) {
+    if (v.empty()) return v;
+    auto blank = [](WCHAR c) { return c == L' ' || c == L'\t'; };
+    bool quotes = v.size() >= 2 && v.front() == L'"' && v.back() == L'"';
+    return blank(v.front()) || blank(v.back()) || quotes ? L"\"" + v + L"\"" : v;
+}
+
 std::wstring ini_serialize(const IniDoc& d) {
     std::wstring out;
     for (auto& s : d.sections) {
         if (!s.name.empty()) out += L"[" + s.name + L"]\r\n";
-        for (auto& l : s.lines) out += (l.entry ? l.key + L"=" + l.value : l.raw) + L"\r\n";
+        for (auto& l : s.lines) out += (l.entry ? l.key + L"=" + quoted_if_needed(l.value) : l.raw) + L"\r\n";
     }
     return out;
 }

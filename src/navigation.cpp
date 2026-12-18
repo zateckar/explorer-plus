@@ -278,7 +278,43 @@ struct TypedNav {
     std::wstring fsDir;              // current folder as a path, empty when virtual
     Pane* pane = nullptr;            // the list it was typed for (in the active tab: another tab shown supersedes it)
     PIDLIST_ABSOLUTE result = nullptr;
+    std::wstring run;                // not a location: what runs (a bare command: as found on the PATH)
 };
+
+// a bare command ("cmd", "notepad") is the one on the PATH, never a same-named program in
+// the folder shown (where a download could have put one); found by its PATHEXT extensions
+static std::wstring command_on_path(const std::wstring& text) {
+    if (text.empty() || text.find_first_of(L"\\/:\"") != std::wstring::npos || text.find(L'.') != std::wstring::npos)
+        return text;
+    std::wstring path(32767, L'\0'), exts(4096, L'\0');
+    DWORD n = GetEnvironmentVariableW(L"PATH", path.data(), (DWORD)path.size());
+    path.resize(n < path.size() ? n : 0);
+    DWORD e = GetEnvironmentVariableW(L"PATHEXT", exts.data(), (DWORD)exts.size());
+    exts.resize(e && e < exts.size() ? e : 0);
+    if (exts.empty()) exts = L".COM;.EXE;.BAT;.CMD";
+    for (size_t b = 0; b <= exts.size();) {
+        size_t s = exts.find(L';', b);
+        if (s == std::wstring::npos) s = exts.size();
+        std::wstring ext = exts.substr(b, s - b);
+        b = s + 1;
+        if (ext.empty()) continue;
+        WCHAR found[MAX_PATH];
+        DWORD f = SearchPathW(path.c_str(), text.c_str(), ext.c_str(), MAX_PATH, found, nullptr);
+        if (f && f < MAX_PATH) return found;
+    }
+    // registered programs ("chrome", "winword"): their App Paths entry
+    std::wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + text + L".exe";
+    for (HKEY root : { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE }) {
+        WCHAR exe[MAX_PATH];
+        DWORD cb = sizeof(exe);
+        if (RegGetValueW(root, key.c_str(), nullptr, RRF_RT_REG_SZ, nullptr, exe, &cb) == ERROR_SUCCESS && exe[0]) {
+            std::wstring s = exe;
+            if (s.size() >= 2 && s.front() == L'"' && s.back() == L'"') s = s.substr(1, s.size() - 2);
+            return s;
+        }
+    }
+    return text;                     // (neither: as the shell finds it)
+}
 
 // not a location: like Explorer, try running it ("cmd", "notepad", URLs). From a message
 // of its own (post_later): the error box's loop would run the rest of the async batch.
@@ -288,7 +324,7 @@ static void typed_run(void* payload) {
     SHELLEXECUTEINFOW sei{ sizeof(sei) };
     sei.fMask = SEE_MASK_FLAG_NO_UI;
     sei.hwnd = g_main;
-    sei.lpFile = job->text.c_str();
+    sei.lpFile = job->run.c_str();
     sei.lpDirectory = job->fsDir.empty() ? nullptr : job->fsDir.c_str();
     sei.nShow = SW_SHOWNORMAL;
     if (!job->text.empty() && ShellExecuteExW(&sei)) {
@@ -332,10 +368,15 @@ static void typed_worker(TypedNav* job) {
         }
     }
     if (!job->result && FAILED(parse_typed(text, &job->result))) job->result = nullptr;
+    if (!job->result) job->run = command_on_path(text);      // (here: the PATH may hold network folders)
     post_async(typed_apply, job);
 }
 
 void navigate_path_text(const std::wstring& text) {
+    if (text.find_first_not_of(L" \t\r\n") == std::wstring::npos) {    // (nothing typed: the address back)
+        SetWindowTextW(g_address, current_display_path().c_str());
+        return;
+    }
     auto* job = new TypedNav{ ++s_typedGen, text, {}, g_pane };
     if (!pidl_is_desktop(g_pane->current)) job->fsDir = pidl_fs_path(g_pane->current);
     worker_submit([job] { typed_worker(job); });

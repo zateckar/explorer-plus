@@ -63,6 +63,8 @@ struct Editor {
     bool partial = false;           // its file holds more than is edited (frames, pages, a bigger size): Save asks for a new file
     bool dirty = false;
     bool copied = false;            // (a screenshot copied, nothing changed since: closed without asking)
+    DWORD copySeq = 0;              // the clipboard's sequence number after that copy: another program's copy ends it
+    bool rewriteWarned = false;     // the Save over its file was asked about (once per session)
     // the view: picture pixels to client ones (x * k + ox)
     double k = 1, ox = 0, oy = 0;
     RECT canvas{};
@@ -405,7 +407,13 @@ bool save_as(Editor& e) {
     if (e.edit) end_text(e, true);
     std::wstring file = ask_file(e);
     if (file.empty()) return false;
-    if (!mime_for(file)) file += L".png";
+    if (!mime_for(file)) {
+        file += L".png";
+        // (the dialog asked about the name as typed; with .png added it may be another file)
+        if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            MessageBoxW(e.wnd, (L"Replace " + title_of(file) + L"?").c_str(), L"Explorer Plus", MB_YESNO | MB_ICONQUESTION) != IDYES)
+            return false;
+    }
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     bool ok = write_file(e, file);
     SetCursor(old);
@@ -415,6 +423,7 @@ bool save_as(Editor& e) {
     }
     e.path = file;
     e.name = title_of(file);
+    e.rewriteWarned = true;
     e.dirty = true;                 // (the title changes either way)
     set_dirty(e, false);
     return true;
@@ -426,6 +435,24 @@ bool save(Editor& e) {
     if (e.edit) end_text(e, true);
     if (!e.dirty && !e.path.empty()) return true;
     if (e.path.empty() || e.partial || !mime_for(e.path)) return save_as(e);
+    // the first save over the opened file: it is written again, so its camera details and colour
+    // profile may go and a JPEG is compressed again; asked once, Save as copy keeps the original
+    // (asked for the kinds that carry camera details or lose quality when compressed again)
+    auto rich = [](const std::wstring& p) {
+        const wchar_t* x = PathFindExtensionW(p.c_str());
+        for (const wchar_t* k : { L".jpg", L".jpeg", L".jpe", L".jfif", L".tif", L".tiff", L".heic", L".heif", L".webp", L".avif" })
+            if (_wcsicmp(x, k) == 0) return true;
+        return false;
+    };
+    if (!e.rewriteWarned && rich(e.path) && GetFileAttributesW(e.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        int r = MessageBoxW(e.wnd,
+            (L"Saving writes the picture again. Camera details, colour profile and other metadata may be lost, "
+             L"and a JPEG is compressed again.\n\nYes: save over " + e.name + L".\nNo: save as a new file.").c_str(),
+            L"Explorer Plus", MB_YESNOCANCEL | MB_ICONWARNING);
+        if (r == IDCANCEL) return false;
+        if (r == IDNO) return save_as(e);
+        e.rewriteWarned = true;
+    }
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     bool ok = write_file(e, e.path);
     SetCursor(old);
@@ -436,6 +463,18 @@ bool save(Editor& e) {
     set_dirty(e, false);
     return true;
 }
+
+// the clipboard is busy for a moment now and then (another program's copy): asked again a few times
+bool open_clipboard_retry(HWND w) {
+    for (int i = 0; i < 5; ++i) {
+        if (OpenClipboard(w)) return true;
+        Sleep(20);
+    }
+    return false;
+}
+
+// a screenshot still on the clipboard is not lost by closing; another program's copy since, it is
+bool copy_kept(const Editor& e) { return e.copied && GetClipboardSequenceNumber() == e.copySeq; }
 
 // the picture as drawn: a DIB (any program), and a PNG (keeps transparency)
 void copy(Editor& e) {
@@ -463,7 +502,7 @@ void copy(Editor& e) {
         st->Release();
     }
     bool put = false;
-    if (OpenClipboard(e.wnd)) {
+    if (open_clipboard_retry(e.wnd)) {
         EmptyClipboard();
         if (dib && SetClipboardData(CF_DIB, dib)) { dib = nullptr; put = true; }
         if (png && SetClipboardData(RegisterClipboardFormatW(L"PNG"), png)) { png = nullptr; put = true; }
@@ -471,7 +510,10 @@ void copy(Editor& e) {
     }
     if (dib) GlobalFree(dib);
     if (png) GlobalFree(png);
-    if (put && e.path.empty()) e.copied = true;
+    if (put && e.path.empty()) {
+        e.copied = true;
+        e.copySeq = GetClipboardSequenceNumber();
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1882,7 +1924,7 @@ bool key(Editor& e, UINT vk) {
 // ------------------------------------------------------------------
 bool can_close(Editor& e) {
     if (e.edit) end_text(e, true);
-    if (!e.dirty || e.copied) return true;
+    if (!e.dirty || copy_kept(e)) return true;
     std::wstring q = e.path.empty() ? L"Save the screenshot before closing?"
                                     : L"Save the changes to " + e.name + L" before closing?";
     int r = MessageBoxW(e.wnd, q.c_str(), L"Explorer Plus", MB_YESNOCANCEL | MB_ICONQUESTION);
@@ -2055,6 +2097,16 @@ LRESULT CALLBACK editor_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
+        case WM_QUERYENDSESSION:
+            // sign-out or shutdown: unsaved edits hold it, so the user can save first (the block's reason
+            // is shown); nothing left unsaved, the block goes
+            if (e.edit) end_text(e, true);
+            if (e.dirty && !copy_kept(e)) {
+                ShutdownBlockReasonCreate(hwnd, L"Picture edits are not saved.");
+                return FALSE;
+            }
+            ShutdownBlockReasonDestroy(hwnd);
+            return TRUE;
         case WM_CLOSE:
             if (e.modal) return 0;          // (its dialog first: the editor is still in use under it)
             if (e.drag == Editor::Drag::Stroke) end_drag(e, true);

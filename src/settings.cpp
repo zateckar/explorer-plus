@@ -159,6 +159,15 @@ struct MainValues {
 };
 static MainValues s_mainLoaded{};        // [main] as loaded / last saved
 
+// told of every change kept here (the window saves soon after: a crash loses nothing)
+static void (*s_onChange)() = nullptr;
+void settings_set_change_hook(void (*f)()) { s_onChange = f; }
+static void changed() { if (s_onChange) s_onChange(); }
+
+static bool same_place(const SplitMode& a, const SplitMode& b) {
+    return a.winW == b.winW && a.winH == b.winH && a.x == b.x && a.y == b.y && a.maximized == b.maximized;
+}
+
 // per-folder entries kept (least recently written go first)
 static constexpr size_t kMaxViews = 1500, kMaxColumns = 500;
 
@@ -185,10 +194,20 @@ static int get_int(const IniDoc& d, const wchar_t* sec, const wchar_t* key, int 
 
 static MainValues main_now() { return { s_defaultView, s_showHidden, s_detailsPane, s_split }; }
 
+// the file was there but couldn't be read at the start: this window began with no tabs of
+// its own, so its tab set must not replace the one saved
+static bool s_loadFailed = false;
+
 void settings_load_all() {
     std::wstring p = ini_path();
     if (p.empty()) return;
-    IniDoc d = read_doc(p);
+    IniDoc d;
+    bool ok = read_doc(p, d);
+    for (int attempt = 0; !ok && attempt < 20; ++attempt) {   // (a virus scanner or a backup may hold it a moment)
+        Sleep(50);
+        ok = read_doc(p, d);
+    }
+    s_loadFailed = !ok;
     s_defaultView = int_to_view(get_int(d, L"main", L"defaultView", 10));   // Details
     s_showHidden = get_int(d, L"main", L"showHidden", 0) != 0;
     s_detailsPane = get_int(d, L"main", L"detailsPane", 1) != 0;
@@ -253,11 +272,12 @@ bool settings_dirty() {
     const MainValues& was = s_mainLoaded;
     bool mainChanged = view_to_int(now.defaultView) != view_to_int(was.defaultView) || now.showHidden != was.showHidden ||
                        now.detailsPane != was.detailsPane || now.split.width != was.split.width ||
-                       now.split.widthRight != was.split.widthRight || now.split.treeVisible != was.split.treeVisible;
+                       now.split.widthRight != was.split.widthRight || now.split.treeVisible != was.split.treeVisible ||
+                       !same_place(now.split, was.split);
     return mainChanged || s_tabsDirty || s_forgetFs || !s_viewsDirty.empty() || !s_columnsDirty.empty() || !s_prefsDirty.empty();
 }
 
-bool settings_save_all() {
+bool settings_save_all(bool closing) {
     MainValues now = main_now();
     const MainValues& was = s_mainLoaded;
     bool saved = update_file([&](IniDoc& d) {
@@ -269,9 +289,9 @@ bool settings_save_all() {
         if (now.split.width != was.split.width) put(L"splitter", now.split.width);
         if (now.split.widthRight != was.split.widthRight) put(L"splitterRight", now.split.widthRight);
         if (now.split.treeVisible != was.split.treeVisible) put(L"treeVisible", now.split.treeVisible);
-        // the window's place: the last window closed is where the next one opens
-        if (now.split.winW != was.split.winW || now.split.winH != was.split.winH ||
-            now.split.x != was.split.x || now.split.y != was.split.y || now.split.maximized != was.split.maximized) {
+        // the window's place: the last window closed is where the next one opens (written
+        // when it closes even if saved before: another window may have written its own since)
+        if (closing || !same_place(now.split, was.split)) {
             put(L"winW", now.split.winW); put(L"winH", now.split.winH);
             put(L"winX", now.split.x);    put(L"winY", now.split.y);
             put(L"maximized", now.split.maximized);
@@ -406,8 +426,11 @@ std::wstring settings_pref_text(const wchar_t* key) {
     return it == s_prefs.end() ? std::wstring() : it->second;
 }
 void settings_set_pref_text(const wchar_t* key, const std::wstring& v) {
+    auto it = s_prefs.find(key);
+    if (it != s_prefs.end() && it->second == v) return;
     s_prefs[key] = v;
     s_prefsDirty.insert(key);
+    changed();
 }
 
 const std::wstring* settings_columns_for(const std::wstring& folderKey) {
@@ -415,31 +438,51 @@ const std::wstring* settings_columns_for(const std::wstring& folderKey) {
     return it == s_columns.end() ? nullptr : &it->second;
 }
 void settings_set_columns_for(const std::wstring& folderKey, const std::wstring& cols) {
+    auto it = s_columns.find(folderKey);
+    if (it == s_columns.end() ? cols.empty() : it->second == cols) return;
     if (cols.empty()) s_columns.erase(folderKey);
     else s_columns[folderKey] = cols;
     s_columnsDirty.insert(folderKey);
+    changed();
 }
 
 View settings_default_view() { return s_defaultView; }
-void settings_set_default_view(const View& v) { s_defaultView = v; }
+void settings_set_default_view(const View& v) {
+    if (view_to_int(v) == view_to_int(s_defaultView)) return;
+    s_defaultView = v;
+    changed();
+}
 
 void settings_forget_fs_folders() {
     for (auto it = s_byFolder.begin(); it != s_byFolder.end();) it = fs_key(it->first) ? s_byFolder.erase(it) : std::next(it);
     for (auto it = s_columns.begin(); it != s_columns.end();) it = fs_key(it->first) ? s_columns.erase(it) : std::next(it);
     s_forgetFs = true;
+    changed();
 }
 const View* settings_view_for(const std::wstring& folderKey) {
     auto it = s_byFolder.find(folderKey);
     return it == s_byFolder.end() ? nullptr : &it->second;
 }
 void settings_set_view_for(const std::wstring& folderKey, const View& v) {
+    auto it = s_byFolder.find(folderKey);
+    if (it != s_byFolder.end() && view_to_int(it->second) == view_to_int(v)) return;
     s_byFolder[folderKey] = v;
     s_viewsDirty.insert(folderKey);
+    changed();
 }
 bool settings_show_hidden() { return s_showHidden; }
-void settings_set_show_hidden(bool b) { s_showHidden = b; }
+void settings_set_show_hidden(bool b) {
+    if (b == s_showHidden) return;
+    s_showHidden = b;
+    changed();
+}
 SplitMode settings_splitter() { return s_split; }
-void settings_set_splitter(const SplitMode& s) { s_split = s; }
+void settings_set_splitter(const SplitMode& s) {
+    bool same = same_place(s, s_split) && s.width == s_split.width && s.widthRight == s_split.widthRight &&
+                s.treeVisible == s_split.treeVisible && s.detailsVisible == s_split.detailsVisible;
+    s_split = s;
+    if (!same) changed();
+}
 
 void settings_tabs(std::wstring& out, int& active) {
     out.clear();
@@ -450,6 +493,7 @@ void settings_tabs(std::wstring& out, int& active) {
 bool settings_set_tabs(const std::vector<std::wstring>& lines, int active) {
     s_tabLines = lines;
     s_activeTab = active;
+    if (s_loadFailed) return true;                  // (kept in memory only: see s_loadFailed)
     s_tabsDirty = true;
     if (!update_file(put_tabs)) return false;      // (still to do: a retry, or the next save, writes it)
     s_tabsDirty = false;
@@ -457,4 +501,9 @@ bool settings_set_tabs(const std::vector<std::wstring>& lines, int active) {
 }
 
 bool settings_details_pane() { return s_detailsPane; }
-void settings_set_details_pane(bool v) { s_detailsPane = v; s_split.detailsVisible = v; }
+void settings_set_details_pane(bool v) {
+    if (v == s_detailsPane && v == s_split.detailsVisible) return;
+    s_detailsPane = v;
+    s_split.detailsVisible = v;
+    changed();
+}

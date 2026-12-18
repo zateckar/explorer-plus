@@ -150,6 +150,7 @@ struct Player {
     int headH = 0;
     RECT clearBtn{};
     bool clearHot = false, splitting = false;
+    int splitGrab = 0;                          // (where in the splitter it was grabbed)
     // the controls bar
     RECT parts[P_COUNT]{};
     RECT seekRail{}, volRail{};
@@ -1215,9 +1216,13 @@ void open_queue(Player& p, const std::vector<std::wstring>& paths, const std::ws
     tab->starter = false;
     tab->temporary = true;           // (kept for next time once the user keeps it)
     tab->q.replace(paths);           // the new tab or an unused starter, both empty
-    if (!start.empty())
+    if (!start.empty()) {
+        int was = tab->q.current();
+        tab->q.set_current(-1);      // (nothing played yet: shuffled, the start file goes first)
         for (int i = 0; i < tab->q.size(); ++i)
-            if (tab->q.at(i).path == start) { tab->q.set_current(i); break; }
+            if (tab->q.at(i).path == start) { tab->q.pick(i); break; }
+        if (tab->q.current() < 0) tab->q.set_current(was);    // (not found: as replace left it)
+    }
     tags_read(tab->q, 0);
     if (!activate) {
         layout_tabs(p);
@@ -1277,6 +1282,7 @@ void play_row(Player& p, int i) {
     if (i < 0 || i >= vq(p).size()) return;
     set_playing(p, p.tabs[(size_t)p.shown].get());
     p.failsInRow = 0;
+    p.q->pick(i);
     play_index(p, i, true);
 }
 
@@ -3861,7 +3867,9 @@ void save_place(Player& p) {
     settings_set_pref(L"playerY", r.top);
     settings_set_pref(L"playerW", r.right - r.left);
     settings_set_pref(L"playerH", r.bottom - r.top);
-    settings_set_pref(L"playerMax", wpl.showCmd == SW_SHOWMAXIMIZED);
+    // (closed while minimised: maximised if it would restore to that)
+    settings_set_pref(L"playerMax", wpl.showCmd == SW_SHOWMAXIMIZED ||
+                      (wpl.showCmd == SW_SHOWMINIMIZED && (wpl.flags & WPF_RESTORETOMAXIMIZED)));
 }
 
 // where the window opens: as last closed (kept on a monitor), else centred on the main
@@ -4451,9 +4459,19 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
             if (p.rowDrag) { row_drag_move(p, pt); return 0; }
             if (p.splitting) {
+                // the splitter follows the mouse from where it was grabbed; a width only
+                // changes with a real move, and is kept as the 96-dpi value showing it exactly
                 RECT rc{};
                 GetClientRect(hwnd, &rc);
-                p.queueW96 = std::clamp(MulDiv(rc.right - pt.x, 96, p.dpi), 160, 900);
+                int x = pt.x - p.splitGrab;
+                if (x == p.splitX) return 0;
+                int qpx = rc.right - x - px(4);
+                int w96 = MulDiv(qpx, 96, p.dpi);
+                while (px(w96) < qpx) ++w96;
+                while (w96 > 0 && px(w96 - 1) >= qpx) --w96;
+                w96 = std::clamp(w96, 180, 900);
+                if (w96 == p.queueW96) return 0;
+                p.queueW96 = w96;
                 layout(p);
                 return 0;
             }
@@ -4475,6 +4493,7 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (PtInRect(&p.clearBtn, pt) && !vq(p).empty()) { command(p, CMD_CLEAR); return 0; }
             if (p.queueShown && !p.full && pt.x >= p.splitX && pt.x < p.splitX + px(4)) {
                 p.splitting = true;
+                p.splitGrab = pt.x - p.splitX;
                 SetCapture(hwnd);
             }
             return 0;
@@ -4499,7 +4518,10 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_CAPTURECHANGED:
             row_drag_end(p, false);
-            p.splitting = false;
+            if (p.splitting) {                      // (a drag cut short keeps where it got to)
+                p.splitting = false;
+                settings_set_pref(L"playerQueueWidth", p.queueW96);
+            }
             p.dragTab = -1;
             p.dragging = false;
             return 0;
@@ -4564,7 +4586,7 @@ bool create_player(bool activate) {
     p.muted = settings_pref(L"playerMuted", 0) != 0;
     restore_queues(p);                      // (shuffle and repeat as the settings have them)
     p.queueShown = settings_pref(L"playerQueue", 1) != 0;
-    p.queueW96 = std::clamp(settings_pref(L"playerQueueWidth", 300), 160, 900);
+    p.queueW96 = std::clamp(settings_pref(L"playerQueueWidth", 300), 180, 900);   // (180: the least layout shows)
     p.level = settings_pref(L"playerLevel", 1) != 0;
     p.slideSecs = std::clamp(settings_pref(L"playerSlideSeconds", 5), 1, 60);
     p.visStyle = std::clamp(settings_pref(L"playerVisual", VIS_SPECTROGRAM), 0, VIS_COUNT - 1);
