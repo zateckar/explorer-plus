@@ -17,7 +17,7 @@ namespace {
 
 enum { ID_ADD = 10, ID_EDIT, ID_DEL, ID_MORE, ID_CUSER, ID_CPASS, ID_CCODE, ID_SHOW, ID_GEN, ID_HISTORY, ID_SYNC, ID_REGISTER,
        ID_UNREGISTER, ID_SETTINGS, ID_DEVSETTINGS, ID_COPY };
-enum { IDM_PW_PASSKEYS = 1, IDM_PW_MOVE };
+enum { IDM_PW_PASSKEYS = 1, IDM_PW_MOVE, IDM_PW_CHANGE, IDM_PW_OTHER, IDM_PW_SHOW };
 
 const wchar_t kTitle[] = L"Passwords";
 constexpr DWORD kClipboardSeconds = 30;
@@ -293,35 +293,86 @@ void provider_form(HWND owner) {
     }
 }
 
-std::wstring default_folder() {
-    for (auto& p : syncconf::load()) return p.root + L"\\Passwords";
-    return {};
+bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+std::wstring folder_of(const std::wstring& p) {
+    size_t s = p.find_last_of(L"\\/");
+    return s == std::wstring::npos ? std::wstring() : p.substr(0, s);
 }
 
-// where the passwords are kept; "" when cancelled
-std::wstring where_form(HWND owner, const std::wstring& now) {
+// OneDrive, Dropbox, Google Drive: KeePass apps on a phone reach a database there
+bool in_cloud_folder(const std::wstring& path) {
+    std::wstring p = lower(path);
+    for (const wchar_t* var : { L"OneDrive", L"OneDriveConsumer", L"OneDriveCommercial" }) {
+        wchar_t v[MAX_PATH] = L"";
+        DWORD n = GetEnvironmentVariableW(var, v, MAX_PATH);
+        if (n && n < MAX_PATH) {
+            std::wstring root = lower(v);
+            if (p.size() > root.size() && p.compare(0, root.size(), root) == 0 && p[root.size()] == L'\\') return true;
+        }
+    }
+    return p.find(L"\\dropbox\\") != std::wstring::npos || p.find(L"\\google drive\\") != std::wstring::npos ||
+           p.find(L"\\my drive\\") != std::wstring::npos;
+}
+
+std::wstring default_file() {
+    for (auto& p : syncconf::load()) return p.root + L"\\Passwords.kdbx";
+    PWSTR docs = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs) out = std::wstring(docs) + L"\\Passwords.kdbx";
+    CoTaskMemFree(docs);
+    return out;
+}
+
+bool read_whole(const std::wstring& path, crypto::Bytes& out) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(h, &sz) && sz.QuadPart < (64ll << 20);
+    if (ok) {
+        out.resize((size_t)sz.QuadPart);
+        DWORD got = 0;
+        ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+enum class Where { First, Move, Other };
+
+// a database file: where to keep a new one, or an existing one to open; "" when cancelled
+std::wstring where_form(HWND owner, const std::wstring& now, Where why) {
     Form f;
     f.icon = IDI_APP;
     f.title = kTitle;
-    f.heading = now.empty() ? L"Where to keep your passwords" : L"Move your passwords";
-    f.text = L"A folder inside one of your sync folders: the sync takes the passwords to your other PCs, where they open with the "
-             L"same sync keys. Each one is a file of its own there, encrypted; nobody without your keys can read them.";
+    f.width = 600;
+    f.heading = why == Where::Move ? L"Move your passwords" : why == Where::Other ? L"Open another database" : L"Where to keep your passwords";
+    f.text = L"Your passwords are a KeePass database (.kdbx) with a master password, so KeePass apps open them too: KeePassXC on "
+             L"a PC, KeePassDX or Keepass2Android on a phone (keep it in OneDrive or Dropbox for that).\n\nIn a sync folder, the "
+             L"sync takes it to your other PCs, which open it with your sync keys - no master password to type there.";
+    if (why != Where::Move) f.text += L" Choose a .kdbx you have already to use it.";
     FField d;
-    d.key = L"folder";
-    d.label = L"Folder";
-    d.kind = F_FOLDER;
-    d.value = now.empty() ? default_folder() : now;
+    d.key = L"file";
+    d.label = L"Database";
+    d.kind = F_FILE;
+    d.saveDialog = why != Where::Other;
+    d.filter = L"KeePass database|*.kdbx";
+    d.value = now.empty() ? default_file() : now;
     f.fields = { d };
-    f.buttons = { { IDOK, now.empty() ? L"OK" : L"Move" }, { IDCANCEL, L"Cancel" } };
+    f.buttons = { { IDOK, why == Where::Move ? L"Move" : L"OK" }, { IDCANCEL, L"Cancel" } };
     std::wstring out;
     f.onButton = [&](Form& f, int id) {
         if (id != IDOK) return true;
-        std::wstring p = f.get(L"folder");
-        while (!p.empty() && (p.back() == L'\\' || p.back() == L'/' || p.back() == L' ')) p.pop_back();
-        if (p.size() < 3 || PathIsRelativeW(p.c_str())) { warn(f.wnd, L"Choose a folder (a full path)."); return false; }
-        if (!sync_in_sync_folder(p) &&
-            MessageBoxW(f.wnd, (p + L" isn't in a sync folder: the passwords stay on this PC only. Keep them there anyway?").c_str(),
-                        kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+        std::wstring p = f.get(L"file");
+        while (!p.empty() && (p.back() == L' ' || p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+        if (p.size() < 3 || PathIsRelativeW(p.c_str())) { warn(f.wnd, L"Choose a file (a full path)."); return false; }
+        if (exists(p) && (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) p += L"\\Passwords.kdbx";
+        else if (lower(PathFindExtensionW(p.c_str())) != L".kdbx" && !exists(p)) p += L".kdbx";
+        if (why == Where::Move && exists(p)) { warn(f.wnd, p + L" is there already. Choose a new name."); return false; }
+        bool keep = sync_in_sync_folder(p) || in_cloud_folder(p);
+        if (!keep && (why == Where::Move || !exists(p)) &&
+            MessageBoxW(f.wnd, (p + L" isn't in a sync folder (or OneDrive, Dropbox): the passwords stay on this PC only. Keep them there "
+                                    L"anyway?").c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
             return false;
         out = p;
         return true;
@@ -329,78 +380,124 @@ std::wstring where_form(HWND owner, const std::wstring& now) {
     return run_form(owner, f) == IDOK ? out : std::wstring();
 }
 
-// the vault's files into another folder
-bool move_vault(HWND owner, const std::wstring& from, const std::wstring& to) {
-    if (lower(from) == lower(to)) return true;
-    SHCreateDirectoryExW(nullptr, to.c_str(), nullptr);
-    std::vector<std::wstring> names;
-    for (const wchar_t* pat : { L"\\*.epw", L"\\*.epk" }) {
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW((from + pat).c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) continue;
-        do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName); while (FindNextFileW(h, &fd));
-        FindClose(h);
+enum class Ask { Open, New, Change };
+
+// the master password (and key file) as a KeePass composite key; ID_MORE: "Another file..."; IDCANCEL
+int master_form(HWND owner, Ask why, const std::wstring& path, const std::wstring& problem, crypto::Key& key) {
+    Form f;
+    f.icon = IDI_APP;
+    f.title = kTitle;
+    f.width = 580;
+    FField p; p.key = L"pw"; p.label = why == Ask::Open ? L"Master password" : L"New master password"; p.kind = F_SECRET;
+    FField c; c.key = L"again"; c.label = L"The same again"; c.kind = F_SECRET;
+    FField k; k.key = L"keyfile"; k.label = L"Key file (optional)"; k.kind = F_FILE;
+    k.help = why == Ask::Open ? L"Only when the database was made with one." : L"A file that's needed besides the password. Leave it empty "
+                                                                               L"unless you know you want one.";
+    if (why == Ask::Open) {
+        f.heading = L"Type the master password";
+        f.text = problem + L"\n\n" + path;
+        f.fields = { p, k };
+        f.buttons = { { ID_MORE, L"Another file...", true }, { IDOK, L"Open" }, { IDCANCEL, L"Cancel" } };
+    } else {
+        f.heading = why == Ask::New ? L"A master password for your passwords" : L"Change the master password";
+        f.text = why == Ask::New
+            ? L"KeePass apps ask for it when they open " + path + L". Explorer Plus asks it once on a PC without your sync keys; "
+              L"PCs with them open the database by themselves.\n\nDon't lose it: without it, only your PCs with the sync keys can "
+              L"open your passwords."
+            : L"For every KeePass app and for PCs without your sync keys. Your PCs with the sync keys go on opening it by themselves.";
+        f.fields = { p, c, k };
+        f.buttons = { { IDOK, why == Ask::New ? L"Make the database" : L"Change" }, { IDCANCEL, L"Cancel" } };
     }
-    for (auto& n : names) {
-        if (GetFileAttributesW((to + L"\\" + n).c_str()) != INVALID_FILE_ATTRIBUTES) {
-            warn(owner, to + L" has passwords of its own already (" + n + L"). Choose an empty folder.");
-            return false;
+    f.onButton = [&](Form& f, int id) {
+        if (id != IDOK) return true;
+        std::wstring pw = f.get(L"pw"), kf = f.get(L"keyfile");
+        while (!kf.empty() && kf.back() == L' ') kf.pop_back();
+        if (why != Ask::Open) {
+            if (pw != f.get(L"again")) { warn(f.wnd, L"The two passwords differ."); return false; }
+            if (pw.empty() && kf.empty()) { warn(f.wnd, L"Choose a master password."); return false; }
+            if (!pw.empty() && pw.size() < 8 &&
+                MessageBoxW(f.wnd, L"That's a short master password: anyone who gets the file can try passwords like it quickly. Use it anyway?",
+                            kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+                return false;
         }
-    }
-    // the key file last: an interrupted move leaves the old folder still whole
-    std::stable_partition(names.begin(), names.end(), [](const std::wstring& n) { return n.size() < 4 || lower(n.substr(n.size() - 4)) != L".epk"; });
-    for (auto& n : names) {
-        if (!CopyFileW((from + L"\\" + n).c_str(), (to + L"\\" + n).c_str(), TRUE)) {
-            warn(owner, L"\"" + n + L"\" couldn't be copied to " + to + L".");
-            return false;
+        crypto::Key fileHash{};
+        if (!kf.empty()) {
+            crypto::Bytes b;
+            if (!read_whole(kf, b)) { warn(f.wnd, L"The key file can't be read: " + kf); return false; }
+            bool ok = kdbx::key_file_hash(b, fileHash);
+            crypto::wipe(b.data(), b.size());
+            if (!ok) { warn(f.wnd, L"That isn't a key file: " + kf); return false; }
         }
-    }
-    for (auto& n : names) DeleteFileW((from + L"\\" + n).c_str());
-    RemoveDirectoryW(from.c_str());          // (only when nothing else is in it)
-    return true;
+        std::string u = sync::to_utf8(pw);
+        key = kdbx::composite_key(u, kf.empty() ? nullptr : &fileHash);
+        crypto::wipe(u.data(), u.size());
+        return true;
+    };
+    int b = run_form(owner, f);
+    for (auto& fl : f.fields) if (!fl.value.empty()) crypto::wipe(fl.value.data(), fl.value.size() * sizeof(wchar_t));
+    return b;
 }
 
-// sync keys, a folder and an open vault; false when the user gave up
+// a database file chosen and open; false when the user gave up
 bool open_vault(HWND owner, pw::Vault& v, synckeys::KeyStore& ks) {
+    bool justChosen = false;
     for (;;) {
-        synckeys::Ring ring;
-        if (!ks.load_ring(ring) || ring.empty()) {
+        std::wstring file = pw::vault_file_setting();
+        if (file.empty()) {
+            file = where_form(owner, L"", Where::First);
+            if (file.empty()) return false;
+            pw::set_vault_file_setting(file);
+            justChosen = true;
+        }
+        sync::Result r = v.open(file, ks);
+        if (r.ok()) return true;
+        if (r.st == sync::Status::NotFound) {
+            if (!justChosen) {
+                // (on a second PC, the sync may not have brought it yet: don't make a second one blindly)
+                Form f;
+                f.icon = IDI_APP;
+                f.title = kTitle;
+                f.heading = L"The passwords aren't there";
+                f.text = L"There's no database at " + file + L" (yet: the sync may still be bringing it).";
+                f.buttons = { { ID_MORE, L"Another file...", true }, { ID_ADD, L"Make a new one" }, { IDCANCEL, L"Close" } };
+                int b = run_form(owner, f);
+                if (b == ID_MORE) { pw::set_vault_file_setting(L""); continue; }
+                if (b != ID_ADD) return false;
+            }
+            crypto::Key key{};
+            int b = master_form(owner, Ask::New, file, L"", key);
+            if (b != IDOK) { if (justChosen) pw::set_vault_file_setting(L""); return false; }
+            SHCreateDirectoryExW(nullptr, folder_of(file).c_str(), nullptr);
+            r = v.create(file, ks, key);
+            if (r.ok()) return true;
+        }
+        std::wstring problem = r.message;
+        while (r.st == sync::Status::Locked) {
+            crypto::Key key{};
+            int b = master_form(owner, Ask::Open, file, problem, key);
+            if (b == ID_MORE) break;
+            if (b != IDOK) return false;
+            r = v.open_with(file, ks, key);
+            if (r.ok()) return true;
+            problem = r.message;
+            if (r.st != sync::Status::Locked) break;
+        }
+        if (r.st != sync::Status::Locked) {
             Form f;
             f.icon = IDI_APP;
             f.title = kTitle;
-            f.heading = L"Your passwords use your sync keys";
-            f.text = L"They're encrypted with the keys of your sync folders, which every PC of yours has once a sync folder is set up "
-                     L"there - and with them, your passwords. This PC has none yet: add a sync folder first (on a second PC, add "
-                     L"the same storage: it brings your keys).";
-            f.buttons = { { ID_SYNC, L"Sync folders..." }, { IDCANCEL, L"Cancel" } };
-            if (run_form(owner, f) != ID_SYNC) return false;
-            sync_folders_dialog(owner);
-            if (!ks.load_ring(ring) || ring.empty()) return false;
+            f.heading = L"The passwords can't be opened";
+            f.text = r.message + L"\n\n" + file;
+            f.buttons = { { ID_MORE, L"Another file...", true }, { IDCANCEL, L"Close" } };
+            if (run_form(owner, f) != ID_MORE) return false;
         }
-        std::wstring folder = pw::vault_folder_setting();
-        if (folder.empty()) {
-            folder = where_form(owner, L"");
-            if (folder.empty()) return false;
-            pw::set_vault_folder_setting(folder);
-        }
-        sync::Result r = v.open(folder, ks, true);
-        if (r.ok()) return true;
-        Form f;
-        f.icon = IDI_APP;
-        f.title = kTitle;
-        f.heading = L"The passwords can't be opened";
-        f.text = r.message + L"\n\n(" + folder + L")";
-        f.buttons = { { ID_MORE, L"Another folder...", true } };
-        if (r.st == sync::Status::Locked) f.buttons.push_back({ ID_SYNC, L"Sync folders..." });
-        f.buttons.push_back({ IDCANCEL, L"Close" });
-        int b = run_form(owner, f);
-        if (b == ID_SYNC) { sync_folders_dialog(owner); continue; }
-        if (b != ID_MORE) return false;
-        std::wstring other = where_form(owner, L"");
+        std::wstring other = where_form(owner, file, Where::Other);
         if (other.empty()) return false;
-        pw::set_vault_folder_setting(other);
+        pw::set_vault_file_setting(other);
+        justChosen = true;
     }
 }
+
 
 } // namespace
 
@@ -430,14 +527,17 @@ void passwords_dialog(HWND owner) {
     bool editing = false;
     ULONGLONG lastReload = GetTickCount64();
     auto describe = [&]() {
-        std::wstring t = L"In " + v.folder() + (sync_in_sync_folder(v.folder())
-                         ? L": encrypted with your sync keys, so your other PCs with this sync folder have them too."
-                         : L": encrypted with your sync keys. It isn't in a sync folder, so they stay on this PC (More... > Move).");
+        std::wstring t = L"In " + v.path() + L", a KeePass database: KeePass apps open it with its master password.";
+        if (sync_in_sync_folder(v.path()))
+            t += v.has_sync_keys() ? L" Your other PCs with this sync folder open it with your sync keys." : L" It's in a sync folder.";
+        else if (!in_cloud_folder(v.path()))
+            t += L" It isn't in a sync folder, so it stays on this PC (More... > Move).";
         size_t pk = 0;
         for (auto& e : v.entries()) pk += e.is_passkey();
         t += L" " + std::to_wstring(v.entries().size() - pk) + L" passwords, " + std::to_wstring(pk) + L" passkeys.";
-        if (!v.unreadable().empty())
-            t += L" " + std::to_wstring(v.unreadable().size()) + L" more can't be opened here yet (saved with newer keys, or damaged).";
+        if (v.key_predates_sync_keys())
+            t += L"\nA device was removed from your sync since the master password was set: it can still open the database. "
+                 L"Change the master password (More...).";
         return t;
     };
     f.text = describe();
@@ -446,10 +546,13 @@ void passwords_dialog(HWND owner) {
         std::vector<std::vector<std::wstring>> rows;
         shownIds.clear();
         for (auto& e : v.entries()) {
-            if (!q.empty() && lower(e.title + L"\n" + e.username + L"\n" + e.urls + L"\n" + e.rpId).find(q) == std::wstring::npos) continue;
+            if (!q.empty() && lower(e.title + L"\n" + e.username + L"\n" + e.urls + L"\n" + e.rpId + L"\n" + e.group).find(q) == std::wstring::npos)
+                continue;
             shownIds.push_back(e.id);
-            rows.push_back({ e.title + (e.is_passkey() ? L"  (passkey)" : L""), e.username, e.is_passkey() ? e.rpId : first_url(e.urls),
-                             code_text(e.totp) });
+            std::wstring name = e.title;
+            if (e.is_passkey() && name.find(L"(Passkey)") == std::wstring::npos) name += L"  (passkey)";
+            if (!e.group.empty()) name += L"  \x2014 " + e.group;
+            rows.push_back({ name, e.username, e.is_passkey() ? e.rpId : first_url(e.urls), code_text(e.totp) });
         }
         f.set_rows(rows);
     };
@@ -499,7 +602,9 @@ void passwords_dialog(HWND owner) {
             lastReload = GetTickCount64();
             std::string sel;
             if (const pw::Entry* e = current(f)) sel = e->id;
-            if (v.reload().ok()) refresh_text(f);
+            sync::Result rr = v.reload();
+            if (rr.ok()) refresh_text(f);
+            else if (rr.message != f.text) { f.text = rr.message; layout(f, true); }    // (its master password changed elsewhere)
             fill(f);
             if (!sel.empty()) select_id(f, sel);
             return;
@@ -519,7 +624,8 @@ void passwords_dialog(HWND owner) {
             case ID_EDIT: if (e) edit(f, *e); return false;
             case ID_DEL: {
                 if (!e) return false;
-                std::wstring q = L"Delete \"" + e->title + L"\"? It goes on your other PCs too, as the sync gets there." +
+                std::wstring q = L"Delete \"" + e->title + L"\"? It goes into the database's Recycle Bin (KeePass apps show it there), "
+                                 L"on your other PCs too, as the sync gets there." +
                                  (e->is_passkey() ? L"\n\nThe site keeps knowing this passkey: remove it in the site's account settings too." : L"");
                 if (MessageBoxW(f.wnd, q.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
                 bool passkey = e->is_passkey();
@@ -543,22 +649,54 @@ void passwords_dialog(HWND owner) {
             case ID_MORE: {
                 HMENU m = CreatePopupMenu();
                 AppendMenuW(m, MF_STRING, IDM_PW_PASSKEYS, L"Passkeys in Windows...");
-                AppendMenuW(m, MF_STRING, IDM_PW_MOVE, L"Move to another folder...");
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_STRING, IDM_PW_CHANGE, L"Change the master password...");
+                AppendMenuW(m, MF_STRING, IDM_PW_MOVE, L"Move the database...");
+                AppendMenuW(m, MF_STRING, IDM_PW_OTHER, L"Open another database...");
+                AppendMenuW(m, MF_STRING, IDM_PW_SHOW, L"Show the database file");
                 RECT r{};
                 GetWindowRect(f.button(ID_MORE), &r);
                 UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, f.wnd, nullptr);
                 DestroyMenu(m);
                 if (cmd == IDM_PW_PASSKEYS) provider_form(f.wnd);
+                if (cmd == IDM_PW_SHOW) {
+                    if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(v.path().c_str())) { SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0); ILFree(pidl); }
+                }
+                if (cmd == IDM_PW_CHANGE) {
+                    crypto::Key key{};
+                    if (master_form(f.wnd, Ask::Change, v.path(), L"", key) == IDOK) {
+                        sync::Result res;
+                        run_busy(f, [&] { res = v.change_key(key); });
+                        if (!res.ok()) warn(f.wnd, res.message);
+                        else MessageBoxW(f.wnd, L"The master password is changed. KeePass apps on your other devices ask for the new one.",
+                                         kTitle, MB_OK | MB_ICONINFORMATION);
+                        refresh_text(f);
+                    }
+                }
                 if (cmd == IDM_PW_MOVE) {
-                    std::wstring to = where_form(f.wnd, v.folder());
-                    if (!to.empty() && lower(to) != lower(v.folder())) {
-                        std::wstring from = v.folder();
-                        v.close();
-                        bool moved = move_vault(f.wnd, from, to);
-                        if (moved) pw::set_vault_folder_setting(to);
-                        if (sync::Result r = v.open(moved ? to : from, *ks, false); !r.ok()) { warn(f.wnd, r.message); return true; }
+                    std::wstring to = where_form(f.wnd, v.path(), Where::Move);
+                    if (!to.empty() && lower(to) != lower(v.path())) {
+                        SHCreateDirectoryExW(nullptr, folder_of(to).c_str(), nullptr);
+                        if (sync::Result res = v.move_to(to); !res.ok()) warn(f.wnd, res.message);
+                        else pw::set_vault_file_setting(to);
                         fill(f);
                         refresh_text(f);
+                    }
+                }
+                if (cmd == IDM_PW_OTHER) {
+                    std::wstring was = v.path();
+                    std::wstring to = where_form(f.wnd, L"", Where::Other);
+                    if (!to.empty() && lower(to) != lower(was)) {
+                        pw::set_vault_file_setting(to);
+                        v.close();
+                        if (!open_vault(f.wnd, v, *ks)) {
+                            // (back to the one that was open)
+                            pw::set_vault_file_setting(was);
+                            if (!v.open(was, *ks).ok()) return true;
+                        }
+                        fill(f);
+                        refresh_text(f);
+                        std::thread([] { passkey_provider_refresh(); }).detach();
                     }
                 }
                 return false;

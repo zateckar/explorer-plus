@@ -66,9 +66,10 @@ set(EP_SYNC_CORE_SOURCES
     src/sync_ipc.cpp
     src/sigv4.cpp
     src/pw_core.cpp
+    src/pw_kdbx.cpp
     src/pw_vault.cpp
 )
-set(EP_SYNC_LIBS bcrypt winhttp advapi32 credui normaliz shell32 ole32 uuid)
+set(EP_SYNC_LIBS bcrypt ncrypt winhttp advapi32 credui normaliz shell32 ole32 uuid)
 set_source_files_properties(third_party/monocypher/monocypher.c src/crypto.cpp src/crypto_file.cpp src/crypto_names.cpp
     PROPERTIES COMPILE_OPTIONS -O2)
 

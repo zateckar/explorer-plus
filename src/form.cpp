@@ -231,7 +231,7 @@ void create_fields(Form& f) {
                 break;
             default:
                 fl.ctl = mk(L"EDIT", fl.value, ES_AUTOHSCROLL | WS_TABSTOP | (fl.kind == F_SECRET ? ES_PASSWORD : 0), id, WS_EX_CLIENTEDGE);
-                if (fl.kind == F_FOLDER) fl.btn = mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, id + 1);
+                if (fl.kind == F_FOLDER || fl.kind == F_FILE) fl.btn = mk(L"BUTTON", L"Browse...", BS_PUSHBUTTON | WS_TABSTOP, id + 1);
                 break;
         }
         if (!fl.help.empty()) fl.hint = mk(L"STATIC", fl.help, SS_NOPREFIX, id + 2);
@@ -265,6 +265,41 @@ bool pick_folder(HWND owner, std::wstring& path) {
     if (!path.empty()) {
         IShellItem* at = nullptr;
         if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&at)))) { d->SetFolder(at); at->Release(); }
+    }
+    bool ok = false;
+    if (SUCCEEDED(d->Show(owner))) {
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(d->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) { path = p; ok = true; CoTaskMemFree(p); }
+            it->Release();
+        }
+    }
+    d->Release();
+    return ok;
+}
+
+bool pick_file(HWND owner, std::wstring& path, const std::wstring& filter, bool save) {
+    IFileDialog* d = nullptr;
+    if (FAILED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return false;
+    DWORD o = 0;
+    d->GetOptions(&o);
+    // (saving: an existing file is fine too, so no overwrite question)
+    d->SetOptions((o & ~FOS_OVERWRITEPROMPT) | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (save ? 0u : (DWORD)FOS_FILEMUSTEXIST));
+    // "Name|*.ext"
+    std::wstring name, spec;
+    if (size_t bar = filter.find(L'|'); bar != std::wstring::npos) { name = filter.substr(0, bar); spec = filter.substr(bar + 1); }
+    std::vector<COMDLG_FILTERSPEC> specs;
+    if (!spec.empty()) specs.push_back({ name.c_str(), spec.c_str() });
+    specs.push_back({ L"All files", L"*.*" });
+    d->SetFileTypes((UINT)specs.size(), specs.data());
+    if (!spec.empty() && spec.size() > 2 && spec.compare(0, 2, L"*.") == 0) d->SetDefaultExtension(spec.c_str() + 2);
+    if (!path.empty()) {
+        size_t slash = path.find_last_of(L"\\/");
+        std::wstring dir = slash == std::wstring::npos ? L"" : path.substr(0, slash);
+        IShellItem* at = nullptr;
+        if (!dir.empty() && SUCCEEDED(SHCreateItemFromParsingName(dir.c_str(), nullptr, IID_PPV_ARGS(&at)))) { d->SetFolder(at); at->Release(); }
+        d->SetFileName(slash == std::wstring::npos ? path.c_str() : path.c_str() + slash + 1);
     }
     bool ok = false;
     if (SUCCEEDED(d->Show(owner))) {
@@ -371,7 +406,7 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HDC dc = (HDC)wp;
             HWND c = (HWND)lp;
             for (auto& fl : f.fields)
-                if (c == fl.ctl && (fl.kind == F_CODE || fl.kind == F_TEXT || fl.kind == F_SECRET || fl.kind == F_FOLDER || fl.kind == F_MULTI)) {
+                if (c == fl.ctl && (fl.kind == F_CODE || fl.kind == F_TEXT || fl.kind == F_SECRET || fl.kind == F_FOLDER || fl.kind == F_FILE || fl.kind == F_MULTI)) {
                     SetTextColor(dc, pal().text);       // a read-only edit
                     SetBkColor(dc, pal().boxFill);
                     return (LRESULT)box_brush();
@@ -410,7 +445,8 @@ LRESULT CALLBACK form_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (i >= f.fields.size()) return 0;
                 if (part == 1 && code == BN_CLICKED) {
                     std::wstring p = f.get(f.fields[i].key);
-                    if (pick_folder(hwnd, p)) {
+                    const FField& fl = f.fields[i];
+                    if (fl.kind == F_FILE ? pick_file(hwnd, p, fl.filter, fl.saveDialog) : pick_folder(hwnd, p)) {
                         f.set(f.fields[i].key, p);
                         if (f.onChange) f.onChange(f, i);
                     }

@@ -273,7 +273,14 @@ public:
         crypto::wipe(b.data(), b.size());
         return ok;
     }
-    void forget() override { credstore::erase(L"sync.ring"); credstore::erase(L"sync.device"); }
+    void forget() override {
+        credstore::erase(L"sync.ring");
+        credstore::erase(L"sync.device");
+        credstore::erase_prefix(L"pw.");
+    }
+    bool load_secret(const std::wstring& name, Bytes& out) override { return credstore::get(L"pw." + name, out); }
+    bool save_secret(const std::wstring& name, const Bytes& b) override { return credstore::put(L"pw." + name, b); }
+    void erase_secret(const std::wstring& name) override { credstore::erase(L"pw." + name); }
 };
 
 class MemKeyStore : public KeyStore {
@@ -285,9 +292,18 @@ public:
         return !missing;
     }
     bool save_device(const DeviceKey& d) override { m_dev = device_blob(d); return true; }
-    void forget() override { m_ring.clear(); m_dev.clear(); }
+    void forget() override { m_ring.clear(); m_dev.clear(); m_secrets.clear(); }
+    bool load_secret(const std::wstring& name, Bytes& out) override {
+        auto it = m_secrets.find(name);
+        if (it == m_secrets.end()) return false;
+        out = it->second;
+        return true;
+    }
+    bool save_secret(const std::wstring& name, const Bytes& b) override { m_secrets[name] = b; return true; }
+    void erase_secret(const std::wstring& name) override { m_secrets.erase(name); }
 private:
     Bytes m_ring, m_dev;
+    std::map<std::wstring, Bytes> m_secrets;
 };
 } // namespace
 

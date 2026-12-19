@@ -72,7 +72,11 @@ public:
     virtual bool save_ring(const Ring& r) = 0;
     virtual bool load_device(DeviceKey& d, bool& missing) = 0;   // missing: nothing stored (not an unreadable one)
     virtual bool save_device(const DeviceKey& d) = 0;
-    virtual void forget() = 0;               // "forget my keys on this device"
+    virtual void forget() = 0;               // "forget my keys on this device" (the secrets below too)
+    // other secrets this device keeps beside the keys (Passwords: a database's key, pw_vault.h)
+    virtual bool load_secret(const std::wstring& name, crypto::Bytes& out) = 0;
+    virtual bool save_secret(const std::wstring& name, const crypto::Bytes& b) = 0;
+    virtual void erase_secret(const std::wstring& name) = 0;
 };
 std::unique_ptr<KeyStore> credential_key_store();     // Credential Manager (this settings namespace)
 std::unique_ptr<KeyStore> memory_key_store();         // tests

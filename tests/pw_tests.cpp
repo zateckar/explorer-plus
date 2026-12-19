@@ -1,10 +1,14 @@
 // Passwords: one-time codes (RFC 4226 / 6238 vectors), the generator, CBOR, ES256 keys and
-// authenticator data, entries, and the vault in a folder (sync conflicts, a new ring generation)
+// authenticator data; KeePass databases (gzip, XML, KDBX 4 with every cipher and key derivation,
+// a file KeePassXC made, passkeys as PEM); the vault (master password, sealed key, sync
+// conflicts merged, Recycle Bin, a new ring generation, moved)
 #include "credstore.h"
 #include "pw_core.h"
+#include "pw_kdbx_kat.h"
 #include "pw_vault.h"
 #include "sync_test_util.h"
 #include "sync_tests_common.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -124,35 +128,6 @@ void test_cbor_and_passkeys() {
     CHECK(k.priv.empty());
 }
 
-void test_entry() {
-    pw::Entry e;
-    e.id = pw::new_entry_id();
-    e.title = L"Šk\x00f3da \x4e2d";
-    e.username = L"me@example.com";
-    e.password = L"p\x00e4ss";
-    e.urls = L"https://a.example\nhttps://b.example";
-    e.totp = L"otpauth://totp/x?secret=GEZDGNBV";
-    e.created = 1;
-    e.modified = 2;
-    e.rpId = L"example.com";
-    e.credId = Bytes(16, 3);
-    e.userHandle = Bytes(8, 4);
-    e.key = Bytes(104, 5);
-    e.unknown.push_back({ 999, Bytes{ 1, 2, 3 } });
-    pw::Entry f;
-    CHECK(f.parse(e.serialize()));
-    CHECK(f.id == e.id && f.title == e.title && f.username == e.username && f.password == e.password && f.urls == e.urls &&
-          f.totp == e.totp && f.created == 1 && f.modified == 2 && f.rpId == e.rpId && f.credId == e.credId &&
-          f.userHandle == e.userHandle && f.key == e.key && f.unknown.size() == 1 && f.unknown[0].first == 999 && f.is_passkey());
-    Bytes b = e.serialize();
-    b.resize(b.size() - 2);
-    CHECK(!f.parse(b));
-    CHECK(!f.parse(ascii("EPE2")));
-    pw::Entry noId;
-    noId.title = L"x";
-    CHECK(!f.parse(noId.serialize()));
-}
-
 synckeys::Ring ring_of(int gens) {
     synckeys::Ring r;
     for (int g = 1; g <= gens; ++g) {
@@ -167,124 +142,463 @@ synckeys::Ring ring_of(int gens) {
 }
 
 bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+Bytes unhex(const char* h) {
+    Bytes b;
+    crypto::unhex(h, b);
+    return b;
+}
+Bytes bytes_of(const std::string& s) { return Bytes(s.begin(), s.end()); }
+bool contains(const Bytes& hay, const std::string& needle) {
+    return std::search(hay.begin(), hay.end(), needle.begin(), needle.end()) != hay.end();
+}
+
+std::string kat_text() {
+    std::string s;
+    char b[80];
+    for (int i = 0; i < 100; ++i) {
+        snprintf(b, sizeof(b), "line %d: the quick brown fox %d\n", i, (i * i) % 97);
+        s += b;
+    }
+    return s;
+}
+
+void test_gzip() {
+    CHECK(kdbx::crc32("123456789", 9) == 0xCBF43926u);
+    Bytes want = bytes_of(kat_text()), out;
+    for (const char* h : { kat::kGzipStored, kat::kGzipFixed, kat::kGzipDynamic }) {
+        Bytes gz = unhex(h);
+        CHECK(kdbx::gunzip(gz, out) && out == want);
+        CHECK(!kdbx::gunzip(gz, out, want.size() - 1));                 // over the limit
+        Bytes bad = gz;
+        bad[bad.size() - 6] ^= 1;                                       // the CRC
+        CHECK(!kdbx::gunzip(bad, out));
+        bad = gz;
+        bad.resize(bad.size() / 2);                                     // cut short
+        CHECK(!kdbx::gunzip(bad, out));
+    }
+    CHECK(kdbx::gunzip(kdbx::gzip(want), out) && out == want);
+    CHECK(kdbx::gunzip(kdbx::gzip({}), out) && out.empty());
+    Bytes big(200000);
+    for (size_t i = 0; i < big.size(); ++i) big[i] = (uint8_t)(i * 7 + (i >> 9));
+    CHECK(kdbx::gunzip(kdbx::gzip(big), out) && out == big);           // more than one stored block
+    CHECK(!kdbx::gunzip(bytes_of("not gzip at all"), out));
+}
+
+void test_xml() {
+    kdbx::Node r;
+    std::string err;
+    CHECK(kdbx::xml_parse("<?xml version=\"1.0\"?>\r\n<!-- c --><A x='1' y=\"&amp;&lt;\"><B>t &amp; &#x4e2d;&#65;</B><C/><D><![CDATA[<raw> & ]]></D>"
+                          "<E>line\r\nline</E></A>", r, &err));
+    CHECK(r.name == "A" && r.attr("x") && *r.attr("x") == "1" && *r.attr("y") == "&<");
+    CHECK(r.child_text("B") == "t & \xe4\xb8\xad" "A" && r.child("C") && r.child_text("C").empty());
+    CHECK(r.child_text("D") == "<raw> & " && r.child_text("E") == "line\nline");
+    kdbx::Node again;
+    CHECK(kdbx::xml_parse(kdbx::xml_write(r), again) && kdbx::xml_write(again) == kdbx::xml_write(r));
+    r.need("F").text = "a\rb\x01<>&\"";                                 // (\x01 isn't XML: dropped)
+    CHECK(kdbx::xml_parse(kdbx::xml_write(r), again) && again.child_text("F") == "a\rb<>&\"");
+    CHECK(!kdbx::xml_parse("<A><B></A>", r));
+    CHECK(!kdbx::xml_parse("<A>&bogus;</A>", r));
+    CHECK(!kdbx::xml_parse("", r));
+    std::string deep;
+    for (int i = 0; i < 300; ++i) deep += "<a>";
+    CHECK(!kdbx::xml_parse(deep, r));
+}
+
+void test_vardict() {
+    kdbx::VarDict d;
+    d.set_u32("P", 2);
+    d.set_u64("M", 1ull << 33);
+    d.set(kdbx::VarDict::ByteArray, "S", Bytes(32, 7));
+    d.set(kdbx::VarDict::String, "name", bytes_of("x"));
+    d.set_u32("P", 3);                                                  // replaced, not added
+    Bytes b = d.serialize();
+    kdbx::VarDict e;
+    CHECK(e.parse(b.data(), b.size()) && e.items.size() == 4);
+    CHECK(e.number("P", 0) == 3 && e.number("M", 0) == (1ull << 33) && e.bytes("S") == Bytes(32, 7) && e.number("none", 9) == 9);
+    CHECK(b[0] == 0x00 && b[1] == 0x01);                                // version 1.0
+    CHECK(!e.parse(b.data(), b.size() - 1));
+}
+
+// a database with small key derivation (the default is slow on purpose)
+kdbx::Database small_db(const uint8_t* kdf, const uint8_t* cipher) {
+    kdbx::Database db = kdbx::create("Test");
+    db.cipher.assign(cipher, cipher + 16);
+    db.kdf = kdbx::VarDict{};
+    db.kdf.set(kdbx::VarDict::ByteArray, "$UUID", Bytes(kdf, kdf + 16));
+    db.kdf.set(kdbx::VarDict::ByteArray, "S", Bytes(32, 1));
+    if (kdf == kdbx::kKdfAes) {
+        db.kdf.set_u64("R", 1000);
+    } else {
+        db.kdf.set_u32("P", 1);
+        db.kdf.set_u64("M", 64 * 1024);
+        db.kdf.set_u64("I", 2);
+        db.kdf.set_u32("V", 0x13);
+    }
+    kdbx::Node& e = db.root_group().add("Entry");
+    e.add("UUID", kdbx::new_uuid());
+    kdbx::Node& s = e.add("String");
+    s.add("Key", "Password");
+    s.add("Value", "very secret value").set_attr("Protected", "True");
+    kdbx::Node& t = e.add("String");
+    t.add("Key", "Title");
+    t.add("Value", "plain title");
+    return db;
+}
+
+void test_kdbx() {
+    crypto::Key key = kdbx::composite_key("pass"), wrong = kdbx::composite_key("Pass");
+    // composite key: SHA-256(SHA-256(password)); no password and no key file: SHA-256 of nothing
+    crypto::Hash32 h1 = crypto::sha256("pass", 4);
+    crypto::Hash32 h2 = crypto::sha256(h1.data(), 32);
+    CHECK(memcmp(key.data(), h2.data(), 32) == 0);
+    crypto::Key kf;
+    CHECK(kdbx::key_file_hash(Bytes(32, 0xAB), kf) && kf.data()[0] == 0xAB);
+    CHECK(kdbx::key_file_hash(bytes_of(std::string(64, 'c')), kf) && kf.data()[0] == 0xCC);
+    std::string check = crypto::hex(crypto::sha256(Bytes(32, 0x11).data(), 32).data(), 4);
+    for (char& c : check) c = (char)toupper((unsigned char)c);         // (upper case, as KeePass writes it)
+    std::string xml2 = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<KeyFile>\r\n\t<Meta>\r\n\t\t<Version>2.0</Version>\r\n\t</Meta>\r\n\t<Key>\r\n"
+                       "\t\t<Data Hash=\"" + check + "\">\r\n\t\t\t11111111 11111111 11111111 11111111\r\n\t\t\t11111111 11111111 11111111 11111111\r\n"
+                       "\t\t</Data>\r\n\t</Key>\r\n</KeyFile>";
+    CHECK(kdbx::key_file_hash(bytes_of(xml2), kf) && kf.data()[0] == 0x11 && kf.data()[31] == 0x11);
+    xml2[xml2.find(check) + 1] ^= 1;                                   // the check doesn't match
+    CHECK(!kdbx::key_file_hash(bytes_of(xml2), kf));
+    CHECK(kdbx::key_file_hash(bytes_of("any other file"), kf));
+    crypto::Hash32 any = crypto::sha256("any other file", 14);
+    CHECK(memcmp(kf.data(), any.data(), 32) == 0);
+
+    struct Case { const uint8_t* kdf; const uint8_t* cipher; uint32_t version; uint32_t compression; };
+    const Case cases[] = { { kdbx::kKdfArgon2id, kdbx::kCipherAes256, 0x00040000, 1 }, { kdbx::kKdfArgon2d, kdbx::kCipherChaCha20, 0x00040001, 1 },
+                           { kdbx::kKdfAes, kdbx::kCipherAes256, 0x00040000, 0 }, { kdbx::kKdfAes, kdbx::kCipherChaCha20, 0x00040001, 0 } };
+    for (const Case& c : cases) {
+        kdbx::Database db = small_db(c.kdf, c.cipher);
+        db.version = c.version;
+        db.compression = c.compression;
+        db.binaries.push_back(Bytes{ 1, 'a', 't', 't' });
+        Bytes file;
+        kdbx::KeyCache cache;
+        CHECK(kdbx::write(db, key, file, &cache));
+        CHECK(kdbx::file_version(file) == c.version);
+        CHECK(!contains(file, "very secret value") && !contains(file, "plain title"));
+        kdbx::Database back;
+        CHECK(kdbx::read(file, key, back, &cache) == kdbx::Error::None);
+        CHECK(kdbx::xml_write(back.xml) == kdbx::xml_write(db.xml) && back.binaries == db.binaries && back.cipher == db.cipher &&
+              back.compression == c.compression && back.version == c.version);
+        kdbx::Database x;
+        CHECK(kdbx::read(file, key, x) == kdbx::Error::None);       // (no cache: derived again)
+        CHECK(kdbx::read(file, wrong, x) == kdbx::Error::WrongKey);
+        Bytes bad = file;
+        bad[20] ^= 1;                                               // the header
+        CHECK(kdbx::read(bad, key, x) != kdbx::Error::None);
+        bad = file;
+        bad[bad.size() - 40] ^= 1;                                  // the payload
+        CHECK(kdbx::read(bad, key, x) == kdbx::Error::Damaged);
+        bad = file;
+        bad.resize(bad.size() - 10);
+        CHECK(kdbx::read(bad, key, x) == kdbx::Error::Damaged);
+        if (const wchar_t* s = _wgetenv(L"EP_KDBX_SAMPLE"))       // (for keepassxc-cli to check; password "pass")
+            tu::write(s, L"case" + std::to_wstring(&c - cases) + L".kdbx", std::string(file.begin(), file.end()));
+        // written twice: another seed, IV and inner key each time
+        Bytes second;
+        CHECK(kdbx::write(db, key, second, &cache) && second != file);
+    }
+    kdbx::Database x;
+    CHECK(kdbx::read(bytes_of("plain text, not a database"), key, x) == kdbx::Error::NotKdbx);
+    Bytes v3 = unhex("03d9a29a67fb4bb501000300");                      // KDBX 3.1
+    v3.resize(64);
+    CHECK(kdbx::file_version(v3) == 0x00030001 && kdbx::read(v3, key, x) == kdbx::Error::OldVersion);
+
+    // times: base64 seconds since year 1, and ISO text
+    uint64_t ft = kdbx::time_to_filetime("2025-06-07T08:09:10Z");
+    CHECK(ft && kdbx::time_to_filetime(kdbx::filetime_to_time(ft)) == ft);
+    SYSTEMTIME st{};
+    FILETIME f{ (DWORD)ft, (DWORD)(ft >> 32) };
+    FileTimeToSystemTime(&f, &st);
+    CHECK(st.wYear == 2025 && st.wMonth == 6 && st.wDay == 7 && st.wHour == 8 && st.wMinute == 9 && st.wSecond == 10);
+    uint8_t u[16];
+    CHECK(kdbx::uuid_bytes(kdbx::new_uuid(), u) && kdbx::new_uuid() != kdbx::new_uuid());
+}
+
+void test_pem() {
+    CHECK(pw::base64url(Bytes{ 0xfb, 0xff }) == "-_8");
+    Bytes b;
+    CHECK(pw::unbase64url("-_8", b) && b == (Bytes{ 0xfb, 0xff }));
+    pw::P256 k;
+    CHECK(k.generate());
+    std::string pem = pw::pem_from_p256(k.priv);
+    CHECK(pem.rfind("-----BEGIN PRIVATE KEY-----\n", 0) == 0 && pem.find("-----END PRIVATE KEY-----") != std::string::npos);
+    Bytes back;
+    CHECK(pw::p256_from_pem(pem, back) && back == k.priv);
+    // KeePassXC's key (Python made it): the same public key comes out
+    Bytes d = unhex(kat::kD), x = unhex(kat::kX), y = unhex(kat::kY);
+    Bytes der = unhex("308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b0201010420");
+    der.insert(der.end(), d.begin(), d.end());
+    Bytes tail = unhex("a14403420004");
+    der.insert(der.end(), tail.begin(), tail.end());
+    der.insert(der.end(), x.begin(), x.end());
+    der.insert(der.end(), y.begin(), y.end());
+    pw::P256 q;
+    CHECK(pw::p256_from_pem("-----BEGIN PRIVATE KEY-----\n" + crypto::base64(der) + "\n-----END PRIVATE KEY-----\n", q.priv));
+    uint8_t qx[32], qy[32];
+    CHECK(q.public_xy(qx, qy) && memcmp(qx, x.data(), 32) == 0 && memcmp(qy, y.data(), 32) == 0);
+    // without the public key (other apps leave it out): worked out from d
+    Bytes shortDer = unhex("3041020100301306072a8648ce3d020106082a8648ce3d03010704273025020101");
+    Bytes dd = unhex("0420");
+    shortDer.insert(shortDer.end(), dd.begin(), dd.end());
+    shortDer.insert(shortDer.end(), d.begin(), d.end());
+    pw::P256 r;
+    CHECK(pw::p256_from_pem("-----BEGIN PRIVATE KEY-----\r\n" + crypto::base64(shortDer) + "\r\n-----END PRIVATE KEY-----", r.priv));
+    CHECK(r.priv == q.priv);
+    // signs, and the signature checks out against the public key
+    Bytes msg = ascii("sign me");
+    Bytes sig;
+    CHECK(r.sign(msg.data(), msg.size(), sig) && pw::p256_verify(x.data(), y.data(), msg.data(), msg.size(), sig));
+    CHECK(!pw::p256_from_pem("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", back));
+    CHECK(!pw::p256_from_pem("", back));
+}
+
+std::wstring write_temp(const std::wstring& dir, const std::wstring& name, const Bytes& b) {
+    tu::write(dir, name, std::string(b.begin(), b.end()));
+    return dir + L"\\" + name;
+}
+
+const pw::Entry* by_title(const pw::Vault& v, const std::wstring& t) {
+    for (auto& e : v.entries()) if (e.title == t) return &e;
+    return nullptr;
+}
+
+// a database KeePassXC made: every field where it's expected, and whatever this code doesn't use kept
+void test_keepassxc_file() {
+    std::wstring dir = tu::temp_root(L"pwkat");
+    Bytes file = unhex(kat::kKdbx);
+    kdbx::Database db;
+    crypto::Key key = kdbx::composite_key("kat password");
+    CHECK(kdbx::read(file, key, db) == kdbx::Error::None);
+    CHECK(db.meta().child_text("DatabaseName") == "KAT" && db.version == 0x00040000);
+    Bytes attach = unhex(kat::kAttach);
+    CHECK(db.binaries.size() == 1 && Bytes(db.binaries[0].begin() + 1, db.binaries[0].end()) == attach);
+
+    std::wstring path = write_temp(dir, L"kat.kdbx", file);
+    auto ks = synckeys::memory_key_store();
+    pw::Vault v;
+    CHECK(v.open(path, *ks).st == sync::Status::Locked);
+    CHECK(v.open_with(path, *ks, kdbx::composite_key("wrong")).st == sync::Status::Locked);
+    CHECK(v.open_with(path, *ks, key).ok() && v.entries().size() == 3);
+    const pw::Entry* bank = by_title(v, L"Bank & Co");
+    CHECK(bank && bank->username == L"me" && bank->password == L"s3cret p\x00e4ssword <>" && bank->group.empty());
+    CHECK(bank && bank->urls == L"https://bank.example\nhttps://login.bank.example" && bank->notes == L"first line\r\nsecond line");
+    CHECK(bank && bank->history.find(L"\told one") != std::wstring::npos && bank->id == "00112233445566778899aabbccddeeff");
+    pw::Totp t;
+    CHECK(bank && pw::totp_parse(sync::to_utf8(bank->totp), t) && t.issuer == "Bank" && t.secret == ascii("1234567890"));
+    const pw::Entry* to = by_title(v, L"TimeOtp");
+    CHECK(to && pw::totp_parse(sync::to_utf8(to->totp), t) && t.digits == 8 && t.period == 60 && t.algo == pw::OtpAlgo::Sha256 &&
+          t.secret == ascii("12345678901234567890"));
+    const pw::Entry* pk = by_title(v, L"Example (Passkey)");
+    CHECK(pk && pk->is_passkey() && pk->rpId == L"example.com" && pk->rpName == L"Example" && pk->userName == L"alice" && pk->group == L"Web");
+    CHECK(pk && pk->credId == unhex(kat::kCred) && pk->userHandle == unhex(kat::kHandle) && !pk->key.empty());
+    if (pk) {
+        pw::P256 q;
+        q.priv = pk->key;
+        uint8_t qx[32], qy[32];
+        CHECK(q.public_xy(qx, qy) && crypto::hex(qx, 32) == kat::kX && crypto::hex(qy, 32) == kat::kY);
+        q.wipe();
+    }
+    // a change saved here: the attachment, the history and the passkey stay as they were
+    pw::Entry e = *bank;
+    e.password = L"new one";
+    CHECK(v.save(e).ok());
+    Bytes now;
+    std::string raw = tu::read(dir, L"kat.kdbx");
+    now.assign(raw.begin(), raw.end());
+    kdbx::Database db2;
+    CHECK(kdbx::read(now, key, db2) == kdbx::Error::None && db2.binaries.size() == 1 &&
+          Bytes(db2.binaries[0].begin() + 1, db2.binaries[0].end()) == attach);
+    pw::Vault w;
+    CHECK(w.open(path, *ks).ok());                                      // (the key is remembered now)
+    const pw::Entry* b2 = by_title(w, L"Bank & Co");
+    CHECK(b2 && b2->password == L"new one" && b2->history.find(L"\ts3cret p\x00e4ssword <>") != std::wstring::npos &&
+          b2->history.find(L"\told one") != std::wstring::npos);
+    const pw::Entry* pk2 = by_title(w, L"Example (Passkey)");
+    CHECK(pk && pk2 && pk2->key == pk->key && pk2->credId == pk->credId);
+    std::string xml = kdbx::xml_write(db2.xml);
+    CHECK(xml.find("KPEX_PASSKEY_FLAG_BE") != std::string::npos && xml.find("<Key>note.txt</Key>") != std::string::npos &&
+          xml.find("KAT_custom") != std::string::npos);
+    // (EP_KDBX_SAMPLE: a copy for keepassxc-cli to check)
+    wchar_t sample[MAX_PATH] = L"";
+    if (GetEnvironmentVariableW(L"EP_KDBX_SAMPLE", sample, MAX_PATH)) CopyFileW(path.c_str(), (std::wstring(sample) + L"\\kat-saved.kdbx").c_str(), FALSE);
+    v.close();
+    w.close();
+    tu::rmrf(dir);
+}
 
 void test_vault() {
     std::wstring dir = tu::temp_root(L"pw");
-    std::wstring folder = dir + L"\\Passwords";
+    std::wstring path = dir + L"\\Passwords.kdbx";
     auto ks = synckeys::memory_key_store();
+    crypto::Key k1 = kdbx::composite_key("first master"), k2 = kdbx::composite_key("second master");
     pw::Vault v;
-    CHECK(v.open(folder, *ks, true).st == sync::Status::Locked);        // no sync keys
-    synckeys::Ring ring = ring_of(1);
-    CHECK(ks->save_ring(ring));
-    CHECK(v.open(folder, *ks, false).st == sync::Status::NotFound);
-    CHECK(v.open(folder, *ks, true).ok() && v.is_open() && v.entries().empty());
-    CHECK(exists(folder + L"\\keys.epk"));
+    CHECK(v.open(path, *ks).st == sync::Status::NotFound);
+    CHECK(!pw::has_key_for(path, *ks));
+    CHECK(v.create(path, *ks, k1).ok() && v.is_open() && v.entries().empty());
+    CHECK(exists(path) && !exists(pw::sealed_key_path(path)));         // (no sync keys: nothing to seal with)
+    CHECK(pw::has_key_for(path, *ks));
+    pw::Vault again;
+    CHECK(again.create(path, *ks, k1).st != sync::Status::Ok);          // there's one there already
 
     pw::Entry e;
     e.title = L"Bank";
     e.username = L"me";
     e.password = L"first";
+    e.urls = L"https://a.example\nhttps://b.example\nhttps://c.example";
+    e.totp = L"GEZDGNBVGY3TQOJQ";
+    e.notes = L"one\r\ntwo";
     CHECK(v.save(e).ok() && e.id.size() == 32 && e.created && e.modified);
-    CHECK(exists(folder + L"\\" + pw::entry_file_name(e.id)));
-    // the file says nothing of what's in it
-    std::string raw = tu::read(folder, pw::entry_file_name(e.id));
+    std::string raw = tu::read(dir, L"Passwords.kdbx");
     CHECK(raw.find("first") == std::string::npos && raw.find("Bank") == std::string::npos);
     e.password = L"second";
     CHECK(v.save(e).ok() && e.history.find(L"\tfirst") != std::wstring::npos);
+    const pw::Entry* got = v.find(e.id);
+    pw::Totp code;                                                      // (a bare key is kept as KeePassXC's otpauth:// link)
+    CHECK(got && got->urls == e.urls && got->notes == L"one\r\ntwo" && got->totp.rfind(L"otpauth://totp/Bank?secret=", 0) == 0 &&
+          pw::totp_parse(sync::to_utf8(got->totp), code) && code.secret == ascii("1234567890"));
+    // in KeePass' own fields
+    {
+        kdbx::Database db;
+        std::string r = tu::read(dir, L"Passwords.kdbx");
+        CHECK(kdbx::read(Bytes(r.begin(), r.end()), k1, db) == kdbx::Error::None);
+        std::string xml = kdbx::xml_write(db.xml);
+        CHECK(xml.find("<Key>KP2A_URL</Key>") != std::string::npos && xml.find("<Key>KP2A_URL_1</Key>") != std::string::npos &&
+              xml.find("<Key>otp</Key>") != std::string::npos && xml.find("<History>") != std::string::npos);
+    }
     pw::Entry passkey;
-    passkey.title = L"example.com";
+    pw::P256 key;
+    CHECK(key.generate());
+    passkey.title = L"Example (Passkey)";
     passkey.rpId = L"example.com";
-    passkey.credId = Bytes(32, 9);
+    passkey.rpName = L"Example";
+    passkey.userName = L"alice";
+    passkey.username = L"alice";
+    passkey.credId = Bytes(16, 9);
+    passkey.userHandle = Bytes(8, 4);
+    passkey.key = key.priv;
     CHECK(v.save(passkey).ok() && v.entries().size() == 2);
+    {
+        kdbx::Database db;
+        std::string r = tu::read(dir, L"Passwords.kdbx");
+        CHECK(kdbx::read(Bytes(r.begin(), r.end()), k1, db) == kdbx::Error::None);
+        std::string xml = kdbx::xml_write(db.xml);
+        CHECK(xml.find("<Key>KPEX_PASSKEY_PRIVATE_KEY_PEM</Key>") != std::string::npos &&
+              xml.find("<Value>example.com</Value>") != std::string::npos && xml.find("<Tags>Passkey</Tags>") != std::string::npos &&
+              xml.find(pw::base64url(Bytes(16, 9))) != std::string::npos);
+    }
 
-    // another PC (another vault object) sees them
+    // another PC (another vault object); this PC remembers the key
     pw::Vault w;
-    CHECK(w.open(folder, *ks, false).ok() && w.entries().size() == 2 && w.find(e.id) && w.find(e.id)->password == L"second");
-    CHECK(w.unreadable().empty());
+    CHECK(w.open(path, *ks).ok() && w.entries().size() == 2 && w.find(e.id) && w.find(e.id)->password == L"second");
+    const pw::Entry* pk = w.find(passkey.id);
+    CHECK(pk && pk->key == key.priv && pk->credId == passkey.credId && pk->userHandle == passkey.userHandle && pk->rpName == L"Example");
+    // a PC that has neither the key nor sync keys: the master password
+    auto other = synckeys::memory_key_store();
+    pw::Vault o;
+    CHECK(o.open(path, *other).st == sync::Status::Locked && !pw::has_key_for(path, *other));
+    CHECK(o.open_with(path, *other, k2).st == sync::Status::Locked);
+    CHECK(o.open_with(path, *other, k1).ok() && pw::has_key_for(path, *other));
+    o.close();
 
-    // a sync conflict: both PCs changed the entry; the copy of the newer one wins
-    std::wstring own = folder + L"\\" + pw::entry_file_name(e.id);
-    std::wstring keep = dir + L"\\older.epw";
-    CHECK(CopyFileW(own.c_str(), keep.c_str(), FALSE));
+    // the sync keys arrive: the key gets sealed beside the database; a PC with only the sync keys opens it
+    synckeys::Ring ring = ring_of(1);
+    CHECK(ks->save_ring(ring));
+    pw::Vault s;
+    CHECK(s.open(path, *ks).ok() && exists(pw::sealed_key_path(path)) && !s.key_predates_sync_keys());
+    auto ringOnly = synckeys::memory_key_store();
+    CHECK(ringOnly->save_ring(ring));
+    CHECK(pw::has_key_for(path, *ringOnly));
+    pw::Vault ro;
+    CHECK(ro.open(path, *ringOnly).ok() && ro.entries().size() == 2);
+    ro.close();
+    s.close();
+
+    // a sync conflict: both PCs changed the database; merged entry by entry
+    std::wstring keep = dir + L"\\older.kdbx";
+    CHECK(CopyFileW(path.c_str(), keep.c_str(), FALSE));
     pw::Entry later = *w.find(e.id);
     later.password = L"third";
-    Sleep(2);
     CHECK(w.save(later).ok());
-    std::wstring conflicted = folder + L"\\" + sync::from_utf8(e.id) + L" (conflicted copy, PC2, 2026-12-19).epw";
-    CHECK(MoveFileW(own.c_str(), conflicted.c_str()));
-    CHECK(CopyFileW(keep.c_str(), own.c_str(), FALSE));
-    CHECK(v.reload().ok() && v.entries().size() == 2);
+    pw::Entry fromW;
+    fromW.title = L"from W";
+    CHECK(w.save(fromW).ok());
+    std::wstring conflicted = dir + L"\\Passwords (conflicted copy, PC2, 2026-12-19).kdbx";
+    CHECK(MoveFileW(path.c_str(), conflicted.c_str()));
+    CHECK(CopyFileW(keep.c_str(), path.c_str(), FALSE));
+    // (v: the older file, and a change of its own made meanwhile)
+    CHECK(v.reload().ok());
+    pw::Entry fromV;
+    fromV.title = L"from V";
+    CHECK(v.save(fromV).ok());
+    CHECK(v.entries().size() == 4);
     const pw::Entry* m = v.find(e.id);
     CHECK(m && m->password == L"third" && m->history.find(L"\tsecond") != std::wstring::npos && m->history.find(L"\tfirst") != std::wstring::npos);
-    CHECK(!exists(conflicted) && exists(own));
-    CHECK(w.reload().ok() && w.find(e.id)->password == L"third");
+    CHECK(!exists(conflicted) && exists(path));
+    CHECK(w.reload().ok() && w.find(e.id)->password == L"third" && w.entries().size() == 4);
 
-    // deleted
-    CHECK(v.remove(passkey.id).ok() && v.entries().size() == 1 && !exists(folder + L"\\" + pw::entry_file_name(passkey.id)));
+    // deleted: into the Recycle Bin (gone from the list); a conflict doesn't bring it back
+    CHECK(CopyFileW(path.c_str(), keep.c_str(), FALSE));
+    CHECK(v.remove(passkey.id).ok() && v.entries().size() == 3 && !v.find(passkey.id));
+    CHECK(MoveFileW(path.c_str(), conflicted.c_str()));
+    CHECK(CopyFileW(keep.c_str(), path.c_str(), FALSE));
+    CHECK(w.reload().ok() && w.entries().size() == 3 && !w.find(passkey.id));
+    {
+        kdbx::Database db;
+        std::string r = tu::read(dir, L"Passwords.kdbx");
+        CHECK(kdbx::read(Bytes(r.begin(), r.end()), k1, db) == kdbx::Error::None);
+        std::string bin = db.meta().child_text("RecycleBinUUID");
+        bool inBin = false;
+        for (auto& g : db.root_group().children)
+            if (g.name == "Group" && g.child_text("UUID") == bin)
+                for (auto& x : g.children) inBin |= x.name == "Entry";
+        CHECK(!bin.empty() && inBin);
+    }
 
-    // the ring moves on (a device removed): a new key under the new generation only, entries again under it
-    std::string before = tu::read(folder, L"keys.epk");
-    synckeys::Ring old = ring;
+    // the ring moves on (a device removed): the key predates it until the master password changes
     synckeys::Ring::Gen g2;
     g2.gen = 2;
     g2.umk = crypto::random_key();
     ring.gens.push_back(g2);
     CHECK(ks->save_ring(ring));
-    std::string entryBefore = tu::read(folder, pw::entry_file_name(e.id));
     pw::Vault r2;
-    CHECK(r2.open(folder, *ks, false).ok() && r2.entries().size() == 1 && r2.find(e.id)->password == L"third");
-    std::string after = tu::read(folder, L"keys.epk");
-    CHECK(after != before && after.find("umk=" + synckeys::umk_id(g2.umk)) != std::string::npos);
-    CHECK(tu::read(folder, pw::entry_file_name(e.id)).substr(4, 8) != entryBefore.substr(4, 8));   // another key
-    // a PC still on the old generation can't open it
-    auto oldKs = synckeys::memory_key_store();
-    CHECK(oldKs->save_ring(old));
+    CHECK(r2.open(path, *ks).ok() && r2.key_predates_sync_keys());
+    CHECK(tu::read(dir, L"Passwords.kdbx.epk").find("umk=" + synckeys::umk_id(g2.umk)) != std::string::npos);   // (sealed again)
+    CHECK(r2.change_key(k2).ok() && !r2.key_predates_sync_keys());
+    // the other open vaults: the master password changed under them
+    CHECK(w.reload().st == sync::Status::Locked);
+    kdbx::Database withK2;
+    CHECK(kdbx::read(bytes_of(tu::read(dir, L"Passwords.kdbx")), k2, withK2) == kdbx::Error::None);
     pw::Vault r3;
-    CHECK(r3.open(folder, *oldKs, false).st == sync::Status::Locked);
-    // opened again with the same ring: nothing moves
+    CHECK(r3.open(path, *ks).ok() && r3.entries().size() == 3);         // (the new key, remembered)
+    CHECK(o.open(path, *other).st == sync::Status::Locked);             // (that PC remembers the old one)
+
+    // moved
+    CHECK(CreateDirectoryW((dir + L"\\sub").c_str(), nullptr));
+    std::wstring moved = dir + L"\\sub\\Moved.kdbx";
+    CHECK(r3.move_to(moved).ok() && r3.path() == moved && exists(moved) && exists(pw::sealed_key_path(moved)));
+    CHECK(!exists(path) && !exists(pw::sealed_key_path(path)));
     pw::Vault r4;
-    CHECK(r4.open(folder, *ks, false).ok() && tu::read(folder, L"keys.epk") == after);
-
-    // two PCs moved on at once: both key files are merged, every entry still opens
-    std::wstring kf = folder + L"\\keys.epk";
-    synckeys::Ring::Gen g3;
-    g3.gen = 3;
-    g3.umk = crypto::random_key();
-    ring.gens.push_back(g3);
-    CHECK(ks->save_ring(ring));
-    pw::Vault a;
-    CHECK(a.open(folder, *ks, false).ok());
-    pw::Entry fromA;
-    fromA.title = L"from A";
-    CHECK(a.save(fromA).ok());
-    std::wstring keysA = dir + L"\\keysA.epk";
-    CHECK(CopyFileW(kf.c_str(), keysA.c_str(), FALSE));
-    // (B: the key file from before A's move, opened with the same new ring)
-    tu::write(folder, L"keys.epk", after);
-    pw::Vault b;
-    CHECK(b.open(folder, *ks, false).ok());
-    pw::Entry fromB;
-    fromB.title = L"from B";
-    CHECK(b.save(fromB).ok());
-    CHECK(CopyFileW(keysA.c_str(), (folder + L"\\keys (conflicted copy, A, 2026-12-19).epk").c_str(), FALSE));
-    pw::Vault both;
-    CHECK(both.open(folder, *ks, false).ok() && both.unreadable().empty() && both.entries().size() == 3);
-    CHECK(!exists(folder + L"\\keys (conflicted copy, A, 2026-12-19).epk"));
-
-    // entries without a key file
-    DeleteFileW(kf.c_str());
-    pw::Vault nk;
-    CHECK(nk.open(folder, *ks, true).st == sync::Status::Rejected);
+    CHECK(r4.open(moved, *ks).ok() && r4.entries().size() == 3);
+    CHECK(r3.move_to(moved).ok());                                      // (same place: nothing to do)
+    if (const wchar_t* s = _wgetenv(L"EP_KDBX_SAMPLE")) CopyFileW(moved.c_str(), (std::wstring(s) + L"\\vault.kdbx").c_str(), FALSE);
 
     // where the passwords are kept
-    CHECK(pw::set_vault_folder_setting(L"D:\\Sync\\Passw\x00f6rds"));
-    CHECK(pw::vault_folder_setting() == L"D:\\Sync\\Passw\x00f6rds");
+    CHECK(pw::set_vault_file_setting(L"D:\\Sync\\Passw\x00f6rds.kdbx"));
+    CHECK(pw::vault_file_setting() == L"D:\\Sync\\Passw\x00f6rds.kdbx");
     std::wstring ini = sync_settings_file();
     DeleteFileW((ini.substr(0, ini.find_last_of(L'\\')) + L"\\Passwords.ini").c_str());
-    CHECK(pw::vault_folder_setting().empty());
+    CHECK(pw::vault_file_setting().empty());
 
+    key.wipe();
     v.close();
     w.close();
+    r2.close();
+    r3.close();
+    r4.close();
     tu::rmrf(dir);
 }
 
@@ -295,6 +609,11 @@ void run_pw_tests() {
     test_otp();
     test_generator();
     test_cbor_and_passkeys();
-    test_entry();
+    test_gzip();
+    test_xml();
+    test_vardict();
+    test_kdbx();
+    test_pem();
+    test_keepassxc_file();
     test_vault();
 }

@@ -12,11 +12,13 @@ namespace uiform {
 
 using syncipc::Msg;
 
-enum FKind { F_TEXT, F_SECRET, F_BOOL, F_CHOICE, F_FOLDER, F_CODE, F_MULTI };   // F_MULTI: several lines of text
+enum FKind { F_TEXT, F_SECRET, F_BOOL, F_CHOICE, F_FOLDER, F_CODE, F_MULTI, F_FILE };   // F_MULTI: several lines of text
 
 struct FField {
     std::wstring key, label, value, help;
     FKind kind = F_TEXT;
+    std::wstring filter;                           // F_FILE: "KeePass database|*.kdbx" ("": any file)
+    bool saveDialog = false;                       // F_FILE: a Save dialog (a new name is fine)
     std::vector<std::wstring> choices, values;     // F_CHOICE: shown, kept
     HWND lab = nullptr, ctl = nullptr, btn = nullptr, hint = nullptr;
 };
@@ -79,7 +81,7 @@ struct Form {
         FField* f = field(key);
         if (!f) return;
         f->value = v;
-        if (f->ctl && (f->kind == F_TEXT || f->kind == F_SECRET || f->kind == F_FOLDER || f->kind == F_CODE || f->kind == F_MULTI)) SetWindowTextW(f->ctl, v.c_str());
+        if (f->ctl && (f->kind == F_TEXT || f->kind == F_SECRET || f->kind == F_FOLDER || f->kind == F_FILE || f->kind == F_CODE || f->kind == F_MULTI)) SetWindowTextW(f->ctl, v.c_str());
     }
     int selected() const { return list ? ListView_GetNextItem(list, -1, LVNI_SELECTED) : -1; }
     HWND button(int id) {
@@ -124,6 +126,7 @@ void apply_theme(Form& f);
 void create_fields(Form& f);
 void set_fields(Form& f, std::vector<FField> fields);   // the fields again; the window grows or shrinks to them
 bool pick_folder(HWND owner, std::wstring& path);
+bool pick_file(HWND owner, std::wstring& path, const std::wstring& filter, bool save);
 void press(Form& f, int id);
 int run_form(HWND owner, Form& f);                  // returns the button that closed it
 // text on the clipboard; a secret (the default) is kept out of the clipboard history and its cloud sync

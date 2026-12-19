@@ -85,8 +85,8 @@ File Explorer while starting in well under 100 ms.
   bucket, a Git repository (Azure DevOps too) or a shared folder, end-to-end encrypted. See
   below.
 - **Passwords** ("…" ▸ Passwords..., or the sync icon in the tray): passwords, one-time codes
-  and passkeys, encrypted with your sync keys and kept in a sync folder, so all your PCs have
-  them. See below.
+  and passkeys in a KeePass database, kept in a sync folder so all your PCs have them (and
+  open them with your sync keys). See below.
 
 ## Sync folders
 
@@ -148,20 +148,30 @@ many files at once waits for you to confirm in Sync folders.
 
 ## Passwords
 
-A password manager built on Sync folders: each entry is a small encrypted file in a folder
-you choose (the first time it offers `Passwords` in your first sync folder), sealed with
-keys that only your sync keys open. The sync takes the files to your other PCs; there is no
-extra account or master password. It needs a sync folder set up first, so the PC has the
-keys. On a PC whose keys are out of date (a device was removed elsewhere), open Sync folders
-once, then Passwords.
+A password manager whose passwords are a **KeePass database** (`.kdbx`, KDBX 4) with a
+master password, so KeePass apps open the same file: KeePassXC or KeePass on a PC, KeePassDX,
+Keepass2Android or Strongbox on a phone. The first time, it asks where to keep it (it offers
+`Passwords.kdbx` in your first sync folder; choose a `.kdbx` you have to use that one) and a
+master password for it (optionally with a key file).
+
+In a sync folder, the sync takes the database to your other PCs, and they open it with **no
+master password to type**: its key is also kept beside it, in `Passwords.kdbx.epk`, sealed
+with your sync keys. A PC without your sync keys asks the master password once and remembers
+the key (in Credential Manager). For a phone, keep the database in OneDrive or Dropbox
+instead, where the phone's KeePass app reaches it. When a device is removed from your sync,
+the window says so: change the master password (More... ▸ "Change the master password..."),
+since that device knew the old key. More... also moves the database, opens another one or
+shows the file.
 
 - **Logins**: name, user name, password (Generate makes a random one), websites, notes.
-  Changing a password keeps the old one under "Earlier..." (the last 20). Copy password and
-  Copy code clear the clipboard after 30 seconds and keep the copy out of the clipboard
-  history.
-- **One-time codes** (TOTP/HOTP, the 6-digit codes of authenticator apps): paste the setup
+  Changing a password keeps the earlier version in the entry's history, as KeePass does
+  ("Earlier..."). Copy password and Copy code clear the clipboard after 30 seconds and keep
+  the copy out of the clipboard history. Deleted entries go to the database's Recycle Bin.
+  Entries in groups show their group; groups, attachments, icons and other apps' fields are
+  kept as they are.
+- **One-time codes** (TOTP, the 6-digit codes of authenticator apps): paste the setup
   key a site shows, or its `otpauth://` link; the list shows the current code and how long
-  it's valid.
+  it's valid. Kept in KeePassXC's `otp` field; KeePass' own `TimeOtp-…` fields are read too.
 - **Passkeys**: Explorer Plus can be a passkey provider of Windows, so Windows' passkey dialog
   saves new passkeys here and signs in with them, after Windows Hello. That needs Windows 11
   24H2 or 25H2 with the November 2025 update or later. More... ▸ "Passkeys in Windows..." ▸
@@ -169,11 +179,14 @@ once, then Passwords.
   providers only from installed apps). Signed releases carry it signed
   (`explorer-plus-passkeys.msix` beside the exe: keep it there); without it, the package is
   registered unsigned, which needs Developer Mode (Settings ▸ System ▸ For developers). Then
-  turn Explorer Plus on in Settings ▸ Accounts ▸ Passkeys ▸ Advanced options. Passkeys are kept with the passwords, so they reach your other PCs too.
+  turn Explorer Plus on in Settings ▸ Accounts ▸ Passkeys ▸ Advanced options. Passkeys are
+  kept in the database in KeePassXC's fields (`KPEX_PASSKEY_…`), so they reach your other PCs,
+  and passkeys made in KeePassXC work here and the other way round.
 
-Two PCs changing the same entry at once: the newer change wins and the other password goes
-into "Earlier...". Removing a device or setting a new sync password makes new keys for the
-passwords as well, the next time a PC opens them.
+Two devices changing the database at once: the sync keeps both files ("Passwords (conflicted
+copy, PC, date).kdbx"), and the next PC that opens it merges them entry by entry, as
+KeePassXC does: the newer version of each entry wins and the other goes into its history;
+deletions and moves between groups count by their time.
 
 ## Requirements
 
@@ -240,7 +253,7 @@ screenshotHotkey=1
 automatically. The Notepad keeps its tabs in `Notepad\session.ini` beside the settings file,
 and each tab's unsaved text in a `note-*.txt` (UTF-16) there; the player keeps its queues in
 `Player\queues.ini`. Sync folders are in `Sync\pairs.ini` (their state in `Sync\pairs\`),
-the passwords' folder in `Passwords.ini`. The passkey package's files are in
+the passwords' database file in `Passwords.ini` (`file=`). The passkey package's files are in
 `%LOCALAPPDATA%\ExplorerPlus\Passkeys`.
 
 Environment variables (diagnostics and tests):
@@ -295,7 +308,7 @@ build\explorer-plus-sync-tests.exe --bench 10000 2048                # sync benc
 `ctest` also runs `explorer-plus-sync-tests`: the sync engine, cryptography (published test
 vectors and frozen known answers), keys, the git backend against a local bare repository
 and S3 against an in-process mock, and the passwords (RFC 4226/6238 one-time code vectors,
-passkey signatures, the vault's merging and re-keying; `--pw` runs only those). With `EXPLORERPLUS_AZDO_TEST_URL` and
+passkey signatures, KeePass databases: gzip, KDBX 4 with every cipher and key derivation, a file KeePassXC made, the merging; `--pw` runs only those). With `EXPLORERPLUS_AZDO_TEST_URL` and
 `EXPLORERPLUS_AZDO_TEST_PAT` set, both it and `sync_test.py` also run against that Azure
 DevOps repository, each on a branch of its own that is deleted afterwards.
 
@@ -349,7 +362,7 @@ src/syntax, textops    the Notepad's lexers, JSON / XML formatting; line, case, 
 src/settings, ini, theme, perf, crash   settings.ini, colours and fonts, profiling, crash dumps
 src/cmdline            command line and typed-path text
 src/sync_*             Sync folders: engine, stores (folder, s3, git, azdo), encryption and keys, agent, IPC, UI
-src/pw_*               Passwords: the vault's files, one-time codes, passkeys (P-256, CBOR), Windows passkey provider, UI
+src/pw_*               Passwords: KeePass KDBX 4 files, the vault (sealed key, merge), one-time codes, passkeys (P-256, CBOR), Windows passkey provider, UI
 src/form               the themed dialogs of Sync folders and Passwords
 src/crypto*, sigv4, credstore, http, proc   cryptography, AWS signatures, Credential Manager, WinHTTP, child processes
 third_party/monocypher Monocypher (cryptography, CC0 / BSD-2-Clause)

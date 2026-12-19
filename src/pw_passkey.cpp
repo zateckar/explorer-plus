@@ -283,10 +283,13 @@ struct UserVault {
     std::unique_ptr<synckeys::KeyStore> ks = synckeys::credential_key_store();
     pw::Vault v;
     sync::Result open() {
-        std::wstring folder = pw::vault_folder_setting();
-        if (folder.empty())
+        std::wstring file = pw::vault_file_setting();
+        if (file.empty())
             return sync::Result::fail(sync::Status::NotFound, L"Explorer Plus keeps no passwords yet: open \"...\" > Passwords in Explorer Plus first.");
-        return v.open(folder, *ks, false);
+        sync::Result r = v.open(file, *ks);
+        if (r.st == sync::Status::Locked)
+            return sync::Result::fail(sync::Status::Locked, L"The passwords are locked: open \"...\" > Passwords in Explorer Plus and type the master password, then try again.");
+        return r;
     }
 };
 
@@ -456,9 +459,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetLockStatus(wa::PLUGIN_LOCK_STATUS* st) override {
         if (!st) return E_POINTER;
-        // opens with this PC's sync keys: nothing to unlock as long as they're here
-        synckeys::Ring ring;
-        *st = !pw::vault_folder_setting().empty() && synckeys::credential_key_store()->load_ring(ring) ? wa::PluginUnlocked : wa::PluginLocked;
+        // opens with the key this PC remembers or the sync keys: nothing to unlock then
+        std::wstring file = pw::vault_file_setting();
+        *st = !file.empty() && pw::has_key_for(file, *synckeys::credential_key_store()) ? wa::PluginUnlocked : wa::PluginLocked;
         return S_OK;
     }
 
@@ -492,10 +495,10 @@ private:
         uint8_t x[32], y[32];
         if (!key.generate() || !key.public_xy(x, y)) return NTE_FAIL;
         pw::Entry e;
-        e.title = m->pRpInformation->pwszName && *m->pRpInformation->pwszName ? m->pRpInformation->pwszName : rpId;
+        e.rpName = m->pRpInformation->pwszName ? m->pRpInformation->pwszName : L"";
+        e.title = (e.rpName.empty() ? rpId : e.rpName) + L" (Passkey)";     // as KeePassXC names them
         e.username = user;
         e.rpId = rpId;
-        e.rpName = m->pRpInformation->pwszName ? m->pRpInformation->pwszName : L"";
         e.userName = user;
         e.userDisplayName = display;
         e.userHandle.assign(u->pbId, u->pbId + u->cbId);
