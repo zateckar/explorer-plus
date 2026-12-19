@@ -7,7 +7,11 @@ name: Build and release
 # v2026.10.10.57); the notes are the commits since the previous release.
 #
 # Optional code signing of release builds: add the repository secrets
-# SIGNING_CERT_PFX_BASE64 (the .pfx, base64-encoded) and SIGNING_CERT_PASSWORD.
+# SIGNING_CERT_PFX_BASE64 (the .pfx, base64-encoded) and SIGNING_CERT_PASSWORD. With them,
+# the zip also carries the passkey provider's package (explorer-plus-passkeys.msix), signed
+# and with the certificate's subject as its publisher (tools/package.ps1), so "Add to
+# Windows" in Passwords needs no Developer Mode. For that, the certificate has to chain to
+# a root Windows trusts (a public code-signing certificate, not a self-signed one).
 #
 # Actions are pinned by commit (the release in the comment); Dependabot updates both.
 

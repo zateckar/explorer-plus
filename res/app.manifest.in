@@ -8,8 +8,9 @@
     </dependentAssembly>
   </dependency>
   <!-- the passkey provider's sparse package (src/pw_passkey.cpp): once the user registers it, the exe
-       runs with its identity. Ignored while no such package is registered, and by older Windows. -->
-  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="CN=Explorer Plus" packageName="RadimZatecka.ExplorerPlus.Passkeys" applicationId="App"/>
+       runs with its identity. Ignored while no such package is registered, and by older Windows.
+       The publisher is CMake's EXPLORERPLUS_PACKAGE_PUBLISHER: the signing certificate's subject. -->
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="@EP_PACKAGE_PUBLISHER_XML@" packageName="RadimZatecka.ExplorerPlus.Passkeys" applicationId="App"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 and 11 -->

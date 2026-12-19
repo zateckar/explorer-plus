@@ -4,6 +4,7 @@
 #include "pw_vault.h"
 #include "resource.h"
 #include "shell_utils.h"
+#include "version.h"
 #include "webauthn_plugin.h"
 #include <appmodel.h>
 #include <bcrypt.h>
@@ -23,9 +24,10 @@ using pw::Bytes;
 // c5400cad-b251-497c-adac-40f1f7e5ceaf: the COM class Windows starts for Explorer Plus' passkeys
 constexpr CLSID kClsid = { 0xc5400cad, 0xb251, 0x497c, { 0xad, 0xac, 0x40, 0xf1, 0xf7, 0xe5, 0xce, 0xaf } };
 const wchar_t kClsidText[] = L"c5400cad-b251-497c-adac-40f1f7e5ceaf";
-// the sparse package; Publisher must be the exe manifest's <msix publisher> (res/app.manifest)
+// the sparse package; Publisher must be the exe manifest's <msix publisher> (res/app.manifest.in)
+// and, signed, the certificate's subject: both come from CMake's EXPLORERPLUS_PACKAGE_PUBLISHER
 const wchar_t kPackageName[] = L"RadimZatecka.ExplorerPlus.Passkeys";
-const wchar_t kPublisher[] = L"CN=Explorer Plus";
+const wchar_t kPublisher[] = EP_PACKAGE_PUBLISHER;
 const wchar_t kAuthenticatorName[] = L"Explorer Plus";
 
 std::wstring w16(const std::string& s) { return sync::from_utf8(s); }
@@ -97,6 +99,12 @@ std::wstring xml_escape(const std::wstring& s) {
     return o;
 }
 
+// the exe's version (a newer release's package replaces the older one)
+std::wstring package_version() {
+    return std::to_wstring(EP_VERSION_MAJOR) + L"." + std::to_wstring(EP_VERSION_MINOR) + L"." + std::to_wstring(EP_VERSION_PATCH) + L"." +
+           std::to_wstring(EP_VERSION_BUILD);
+}
+
 std::string manifest_text() {
     std::wstring exe = exe_path().substr(exe_dir().size() + 1);
     std::wstring m = LR"(<?xml version="1.0" encoding="utf-8"?>
@@ -108,7 +116,7 @@ std::string manifest_text() {
   xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
   xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
   IgnorableNamespaces="uap uap10 desktop6 rescap com">
-  <Identity Name=")" + std::wstring(kPackageName) + LR"(" Publisher=")" + kPublisher + LR"(" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Identity Name=")" + std::wstring(kPackageName) + LR"(" Publisher=")" + xml_escape(kPublisher) + LR"(" Version=")" + package_version() + LR"(" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>Explorer Plus passkeys</DisplayName>
     <PublisherDisplayName>Explorer Plus</PublisherDisplayName>
@@ -176,6 +184,13 @@ bool write_logo(const std::wstring& path, int size) {
     for (IUnknown* u : std::initializer_list<IUnknown*>{ frame, enc, st, bmp, f }) if (u) u->Release();
     DestroyIcon(icon);
     return ok;
+}
+
+// the package's files: its manifest for this exe, and the logos
+bool write_package(const std::wstring& dir) {
+    std::string m = manifest_text();
+    return write_bytes(dir + L"\\AppxManifest.xml", m.data(), m.size()) && write_logo(dir + L"\\logo44.png", 44) &&
+           write_logo(dir + L"\\logo50.png", 50) && write_logo(dir + L"\\logo150.png", 150);
 }
 
 // the logo Windows shows beside the provider's name: a key, base64 of the SVG
@@ -643,6 +658,7 @@ PasskeyProviderStatus passkey_provider_status() {
     PasskeyProviderStatus s;
     s.api = wa::load().ok;
     s.devMode = dev_mode();
+    s.signedPackage = GetFileAttributesW((exe_dir() + L"\\" + kSignedPackage).c_str()) != INVALID_FILE_ATTRIBUTES;
     s.registered = !installed_full_name().empty();
     s.windows = windows_build();
     if (s.api && s.registered) {
@@ -659,21 +675,31 @@ bool passkey_provider_register(std::wstring& error) {
                 L"or later (this is build " + windows_build() + L").";
         return false;
     }
-    std::wstring dir = package_dir();
-    if (dir.empty() || (SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr) != ERROR_SUCCESS && GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)) {
-        error = L"The package's folder couldn't be made (" + dir + L").";
-        return false;
+    // a release's signed package beside the exe: installs without Developer Mode
+    std::wstring msix = exe_dir() + L"\\" + kSignedPackage;
+    bool installed = false;
+    if (GetFileAttributesW(msix.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        installed = powershell(L"Add-AppxPackage -Path " + ps_quote(msix) + L" -ExternalLocation " + ps_quote(exe_dir()) +
+                               L" -ForceApplicationShutdown -ForceUpdateFromAnyVersion", error);
+        if (!installed && !dev_mode()) {
+            error = L"Windows didn't install the signed package (" + std::wstring(kSignedPackage) + L"): " + error;
+            return false;
+        }
     }
-    std::string m = manifest_text();
-    if (!write_bytes(dir + L"\\AppxManifest.xml", m.data(), m.size()) || !write_logo(dir + L"\\logo44.png", 44) ||
-        !write_logo(dir + L"\\logo50.png", 50) || !write_logo(dir + L"\\logo150.png", 150)) {
-        error = L"The package's files couldn't be written in " + dir + L".";
-        return false;
-    }
-    {
-        // (again when it's there: the exe may have moved since)
+    if (!installed) {
+        // the same files unsigned, registered from %LOCALAPPDATA% (again when it's there: the exe may have moved since)
+        std::wstring dir = package_dir();
+        if (dir.empty() || (SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr) != ERROR_SUCCESS && GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)) {
+            error = L"The package's folder couldn't be made (" + dir + L").";
+            return false;
+        }
+        if (!write_package(dir)) {
+            error = L"The package's files couldn't be written in " + dir + L".";
+            return false;
+        }
+        error.clear();
         if (!powershell(L"Add-AppxPackage -Register " + ps_quote(dir + L"\\AppxManifest.xml") + L" -ExternalLocation " + ps_quote(exe_dir()) +
-                        L" -ForceApplicationShutdown", error)) {
+                        L" -ForceApplicationShutdown -ForceUpdateFromAnyVersion", error)) {
             if (!dev_mode()) error += L"\n\nAn unsigned package needs Developer Mode: Settings > System > For developers.";
             return false;
         }
@@ -698,6 +724,13 @@ void passkey_provider_refresh() {
 }
 
 void passkey_open_settings() { ShellExecuteW(nullptr, nullptr, L"ms-settings:savedpasskeys", nullptr, nullptr, SW_SHOWNORMAL); }
+
+int passkey_package_main(const std::wstring& folder) {
+    if (folder.empty()) return 2;
+    if (SHCreateDirectoryExW(nullptr, folder.c_str(), nullptr) != ERROR_SUCCESS && GetFileAttributesW(folder.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return 1;
+    return write_package(folder) ? 0 : 1;
+}
 
 int passkey_helper_main(const std::wstring& verb) {
     const wa::Api& a = wa::load();

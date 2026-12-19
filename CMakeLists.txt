@@ -21,7 +21,20 @@ set(EP_VERSION_LABEL ${EXPLORERPLUS_VERSION_LABEL})
 if(NOT EP_VERSION_LABEL)
     set(EP_VERSION_LABEL ${PROJECT_VERSION})
 endif()
+# The passkey provider's package (src/pw_passkey.cpp): its publisher is the subject of the
+# certificate that signs it, exactly (tools/package.ps1 reads it from SIGN_PFX). Unsigned
+# builds keep the default and register the package through Developer Mode.
+set(EXPLORERPLUS_PACKAGE_PUBLISHER "CN=Explorer Plus" CACHE STRING "Passkey package publisher (the signing certificate's subject)")
+set(EP_PACKAGE_PUBLISHER_XML "${EXPLORERPLUS_PACKAGE_PUBLISHER}")
+string(REPLACE "&" "&amp;" EP_PACKAGE_PUBLISHER_XML "${EP_PACKAGE_PUBLISHER_XML}")
+string(REPLACE "<" "&lt;" EP_PACKAGE_PUBLISHER_XML "${EP_PACKAGE_PUBLISHER_XML}")
+string(REPLACE ">" "&gt;" EP_PACKAGE_PUBLISHER_XML "${EP_PACKAGE_PUBLISHER_XML}")
+string(REPLACE "\"" "&quot;" EP_PACKAGE_PUBLISHER_XML "${EP_PACKAGE_PUBLISHER_XML}")
+set(EP_PACKAGE_PUBLISHER_C "${EXPLORERPLUS_PACKAGE_PUBLISHER}")
+string(REPLACE "\\" "\\\\" EP_PACKAGE_PUBLISHER_C "${EP_PACKAGE_PUBLISHER_C}")
+string(REPLACE "\"" "\\\"" EP_PACKAGE_PUBLISHER_C "${EP_PACKAGE_PUBLISHER_C}")
 configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/version.h @ONLY)
+configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/generated/app.manifest @ONLY)
 
 # Sync folders (docs/sync-plan.md): everything but the UI, shared by the app and the sync
 # tests. The one third-party library is Monocypher (third_party/monocypher, CC0 / BSD-2).
@@ -124,12 +137,14 @@ add_executable(explorer-plus WIN32
     res/resource.rc
 )
 
-# Windows resources (res/): manifest, icon, version info; IDs from src/resource.h,
-# version numbers from the generated version.h
+# Windows resources (res/): manifest (generated/app.manifest, from res/app.manifest.in), icon,
+# version info; IDs from src/resource.h, version numbers from the generated version.h
 file(GLOB EP_RES_ICONS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/*.ico")
 set_source_files_properties(res/resource.rc PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/res;${CMAKE_CURRENT_SOURCE_DIR}/src;${CMAKE_CURRENT_BINARY_DIR}/generated"
-    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/app.manifest;${EP_RES_ICONS};${CMAKE_CURRENT_SOURCE_DIR}/src/resource.h;${CMAKE_CURRENT_BINARY_DIR}/generated/version.h")
+    OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/generated/app.manifest;${EP_RES_ICONS};${CMAKE_CURRENT_SOURCE_DIR}/src/resource.h;${CMAKE_CURRENT_BINARY_DIR}/generated/version.h")
+# (version.h for the code too: the passkey package's version and publisher)
+target_include_directories(explorer-plus PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 # optimized for size: a third smaller than -O2, and tools/perf.py measures no difference
 # (listing, sorting, scrolling 30,000 files). The number crunching (loudness scans whole

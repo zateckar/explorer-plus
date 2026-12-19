@@ -9,7 +9,12 @@
 .NOTES
     Needs MinGW-w64 g++ (with windres) and CMake on PATH, plus Ninja, GNU Make (make) or
     MinGW's mingw32-make.
-    Set SIGN_PFX / SIGN_PFX_PASSWORD to sign the exe (Windows SDK signtool).
+    Set SIGN_PFX / SIGN_PFX_PASSWORD to sign the exe and to ship the passkey provider's
+    package beside it, signed (explorer-plus-passkeys.msix: Windows SDK signtool and
+    makeappx). The package's publisher is the certificate's subject, built into the exe too.
+    For the package to install on users' PCs without Developer Mode, the certificate must
+    chain to a root Windows trusts (a public code-signing certificate); with a self-signed
+    one, each PC needs it in Local Machine > Trusted People first.
 #>
 param(
     [string]$Version = "",          # major.minor.patch; empty: the CMakeLists default
@@ -29,9 +34,41 @@ try {
                      elseif (Get-Command mingw32-make -ErrorAction SilentlyContinue) { "MinGW Makefiles" }
                      else { throw "no build tool: install Ninja or a make" }
     }
+    # the Windows SDK tool `name`: the newest SDK by version (as text, 10.0.9xxx would sort after 10.0.22621)
+    function Find-SdkTool([string]$name) {
+        $t = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\$name" -ErrorAction SilentlyContinue |
+            Sort-Object { $v = $null; if ([version]::TryParse($_.Directory.Parent.Name, [ref]$v)) { $v } else { [version]"0.0" } } -Descending |
+            Select-Object -First 1
+        if (-not $t) { throw "$name not found (Windows SDK)" }
+        $t.FullName
+    }
+    function Invoke-Sign([string]$file) {
+        # (the timestamp server fails a request now and then: three tries)
+        for ($try = 1; $try -le 3; $try++) {
+            & (Find-SdkTool signtool.exe) sign /fd SHA256 /f $env:SIGN_PFX /p $env:SIGN_PFX_PASSWORD `
+                /tr http://timestamp.digicert.com /td SHA256 /d "Explorer Plus" $file
+            if (-not $LASTEXITCODE) { break }
+            if ($try -eq 3) { throw "signing $file failed" }
+            Start-Sleep -Seconds (10 * $try)
+        }
+        & (Find-SdkTool signtool.exe) verify /pa /q $file        # (a signature that doesn't validate fails here)
+        if ($LASTEXITCODE) { throw "the signature of $file does not verify" }
+    }
+
+    # the passkey package's publisher: exactly the signing certificate's subject (signtool
+    # refuses a package whose publisher differs); unsigned builds keep CMake's default
+    $publisher = "CN=Explorer Plus"
+    if ($env:SIGN_PFX) {
+        $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($env:SIGN_PFX, $env:SIGN_PFX_PASSWORD, "EphemeralKeySet")
+        $publisher = $cert.Subject
+        $cert.Dispose()
+        Write-Host "package publisher: $publisher"
+    }
+
     # every version setting is passed each time: CMake caches them across runs
     $cfg = @("-S", ".", "-B", $BuildDir, "-G", $Generator, "-DCMAKE_BUILD_TYPE=Release",
-             "-DEXPLORERPLUS_BUILD=$Build", "-DEXPLORERPLUS_VERSION_LABEL=$Label")
+             "-DEXPLORERPLUS_BUILD=$Build", "-DEXPLORERPLUS_VERSION_LABEL=$Label",
+             "-DEXPLORERPLUS_PACKAGE_PUBLISHER=$publisher")
     $cfg += if ($Version) { "-DEXPLORERPLUS_VERSION=$Version" } else { "-UEXPLORERPLUS_VERSION" }
     & cmake @cfg
     if ($LASTEXITCODE) { throw "cmake configure failed" }
@@ -42,17 +79,21 @@ try {
     if (-not (Test-Path $exe)) { throw "$exe was not produced" }
 
     # optional Authenticode signing: SIGN_PFX (path to a .pfx) + SIGN_PFX_PASSWORD
+    $msix = $null
     if ($env:SIGN_PFX) {
-        # the newest SDK by version (as text, 10.0.9xxx would sort after 10.0.22621)
-        $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-            Sort-Object { $v = $null; if ([version]::TryParse($_.Directory.Parent.Name, [ref]$v)) { $v } else { [version]"0.0" } } -Descending |
-            Select-Object -First 1
-        if (-not $signtool) { throw "signtool.exe not found (Windows SDK)" }
-        & $signtool.FullName sign /fd SHA256 /f $env:SIGN_PFX /p $env:SIGN_PFX_PASSWORD `
-            /tr http://timestamp.digicert.com /td SHA256 /d "Explorer Plus" $exe
-        if ($LASTEXITCODE) { throw "signing failed" }
-        & $signtool.FullName verify /pa /q $exe        # (a signature that doesn't validate fails here)
-        if ($LASTEXITCODE) { throw "the signature does not verify" }
+        Invoke-Sign $exe
+
+        # the passkey provider's package (src/pw_passkey.h): the exe writes its files (the
+        # same ones it registers unsigned under Developer Mode), makeappx packs them
+        $pkgDir = Join-Path (Resolve-Path $BuildDir) "passkey-package"
+        if (Test-Path $pkgDir) { Remove-Item -Recurse -Force $pkgDir }
+        $p = Start-Process -FilePath $exe -ArgumentList "--passkey-package", "`"$pkgDir`"" -Wait -PassThru
+        if ($p.ExitCode -or -not (Test-Path (Join-Path $pkgDir "AppxManifest.xml"))) { throw "the passkey package's files were not written ($($p.ExitCode))" }
+        $msix = Join-Path $BuildDir "explorer-plus-passkeys.msix"
+        # /nv: a package with external content (the exe beside it) fails makeappx's checks for full packages
+        & (Find-SdkTool makeappx.exe) pack /d $pkgDir /p $msix /nv /o
+        if ($LASTEXITCODE) { throw "makeappx failed" }
+        Invoke-Sign $msix
     }
     $ver = (Get-Item $exe).VersionInfo.ProductVersion
     $name = "explorer-plus-$ver-win-x64"
@@ -62,6 +103,7 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory $stage | Out-Null
     Copy-Item $exe $stage
+    if ($msix) { Copy-Item $msix $stage }
     foreach ($f in "README.md", "LICENSE") { if (Test-Path $f) { Copy-Item $f $stage } }
 
     $zip = Join-Path $OutDir "$name.zip"

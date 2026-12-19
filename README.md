@@ -166,9 +166,10 @@ once, then Passwords.
   saves new passkeys here and signs in with them, after Windows Hello. That needs Windows 11
   24H2 or 25H2 with the November 2025 update or later. More... ▸ "Passkeys in Windows..." ▸
   "Add to Windows" registers a small package for the exe where it is (Windows takes passkey
-  providers only from installed apps; being unsigned, it needs Developer Mode, Settings ▸
-  System ▸ For developers). Then turn Explorer Plus on in Settings ▸ Accounts ▸ Passkeys ▸
-  Advanced options. Passkeys are kept with the passwords, so they reach your other PCs too.
+  providers only from installed apps). Signed releases carry it signed
+  (`explorer-plus-passkeys.msix` beside the exe: keep it there); without it, the package is
+  registered unsigned, which needs Developer Mode (Settings ▸ System ▸ For developers). Then
+  turn Explorer Plus on in Settings ▸ Accounts ▸ Passkeys ▸ Advanced options. Passkeys are kept with the passwords, so they reach your other PCs too.
 
 Two PCs changing the same entry at once: the newer change wins and the other password goes
 into "Earlier...". Removing a device or setting a new sync password makes new keys for the
@@ -203,7 +204,7 @@ window alone; `--sync-cli <request> [key=value ...]` talks to the agent (scripts
 `--screenshot` opens the region picker alone (the agent starts it for Alt+Q);
 `--passwords` opens the Passwords window alone. `--passkey-server`, `--passkey-register`,
 `--passkey-unregister` and `--passkey-sync` are for Windows and the passkey package, not
-for typing.
+for typing; `--passkey-package <folder>` writes the package's files there (for packaging).
 
 ## Settings
 
@@ -320,6 +321,11 @@ published as a GitHub release, nothing to do by hand:
 
 Pull requests are built and tested but not released. To sign the exe, add the
 repository secrets `SIGNING_CERT_PFX_BASE64` (base64 of the .pfx) and `SIGNING_CERT_PASSWORD`.
+Signed builds also ship the passkey provider's package, `explorer-plus-passkeys.msix`,
+signed with the same certificate; its publisher is the certificate's subject, which the
+build puts in the exe too (`-DEXPLORERPLUS_PACKAGE_PUBLISHER`). It installs on users' PCs
+only if the certificate chains to a root Windows trusts, so use a public code-signing
+certificate, not a self-signed one.
 
 ## Source layout
 

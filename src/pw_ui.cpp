@@ -254,11 +254,13 @@ void provider_form(HWND owner) {
                    L"passwords, so your other PCs have them too.\n\nWindows takes passkey providers only from installed apps: "
                    L"\"Add to Windows\" registers a small package for explorer-plus.exe where it is now (move the exe and add it "
                    L"again). ";
-            text += s.devMode ? L"Developer Mode is on, so the unsigned package can be registered."
-                              : L"An unsigned package needs Developer Mode (Settings > System > For developers), which is off.";
+            text += s.signedPackage ? L"It's the signed package that came with Explorer Plus."
+                  : s.devMode       ? L"Developer Mode is on, so the unsigned package can be registered."
+                                    : L"This copy of Explorer Plus has no signed package, and an unsigned one needs Developer Mode "
+                                      L"(Settings > System > For developers), which is off.";
             text += L"\n\nThen turn Explorer Plus on in Settings > Accounts > Passkeys > Advanced options.";
             f.buttons = { { ID_REGISTER, L"Add to Windows" } };
-            if (!s.devMode) f.buttons.insert(f.buttons.begin(), { ID_DEVSETTINGS, L"Developer settings...", true });
+            if (!s.signedPackage && !s.devMode) f.buttons.insert(f.buttons.begin(), { ID_DEVSETTINGS, L"Developer settings...", true });
             f.buttons.push_back({ IDCANCEL, L"Close" });
         } else {
             text = s.enabled == 1 ? L"Explorer Plus is a passkey provider of Windows, and it's on: Windows' passkey dialog offers it."

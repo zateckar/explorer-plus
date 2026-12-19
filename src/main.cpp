@@ -1055,6 +1055,7 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         if (sc.sync) std::_Exit(sync_agent_main(sc.headless));
         if (sc.syncCli) std::_Exit(sync_cli_main(sc.syncArgs));
         // Windows' passkey provider (pw_passkey.h): helpers that run with the package's identity
+        if (sc.passkey == L"--passkey-package") std::_Exit(passkey_package_main(sc.path));
         if (!sc.passkey.empty() && sc.passkey != L"--passkey-server") std::_Exit(passkey_helper_main(sc.passkey));
     }
 

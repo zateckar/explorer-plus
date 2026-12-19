@@ -7,3 +7,5 @@
 #define EP_VERSION_BUILD  @EP_VERSION_BUILD@
 #define EP_VERSION_STRING "@EP_VERSION_LABEL@"
 #define EP_VERSION_WSTRING L"@EP_VERSION_LABEL@"
+// the passkey package's publisher (CMake's EXPLORERPLUS_PACKAGE_PUBLISHER; also in the exe's manifest)
+#define EP_PACKAGE_PUBLISHER L"@EP_PACKAGE_PUBLISHER_C@"
