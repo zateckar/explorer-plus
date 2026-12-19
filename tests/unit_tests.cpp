@@ -208,6 +208,13 @@ static void command_line() {
     c = parse_command_line(L"explorer-plus.exe --screenshot");
     CHECK(c.screenshot && !c.play && !c.notepad && !c.sync && c.path.empty());
     CHECK(!parse_command_line(L"explorer-plus.exe C:\\screenshot").screenshot);
+    c = parse_command_line(L"explorer-plus.exe --passwords");
+    CHECK(c.passwords && c.passkey.empty() && c.path.empty());
+    // COM starts the passkey server with -Embedding after the manifest's arguments
+    c = parse_command_line(L"\"C:\\ep\\explorer-plus.exe\" --Passkey-Server -Embedding");
+    CHECK(c.passkey == L"--passkey-server" && c.path.empty() && !c.passwords);
+    c = parse_command_line(L"explorer-plus.exe --passkey-register");
+    CHECK(c.passkey == L"--passkey-register");
     // a quoted path ending in a backslash, with more after it: the flags aren't swallowed
     c = parse_command_line(L"explorer-plus.exe \"C:\\My Folder\\\" --new-window");
     CHECK(c.newWindow);

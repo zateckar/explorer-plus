@@ -84,6 +84,9 @@ File Explorer while starting in well under 100 ms.
 - **Sync folders** ("…" ▸ Sync folders...): keep folders the same on your PCs through an S3
   bucket, a Git repository (Azure DevOps too) or a shared folder, end-to-end encrypted. See
   below.
+- **Passwords** ("…" ▸ Passwords..., or the sync icon in the tray): passwords, one-time codes
+  and passkeys, encrypted with your sync keys and kept in a sync folder, so all your PCs have
+  them. See below.
 
 ## Sync folders
 
@@ -143,6 +146,34 @@ Tokens and keys are kept in Windows' Credential Manager, never in the settings f
 Conflicting edits keep both versions ("name (conflicted copy, PC, date).ext"); deleting
 many files at once waits for you to confirm in Sync folders.
 
+## Passwords
+
+A password manager built on Sync folders: each entry is a small encrypted file in a folder
+you choose (the first time it offers `Passwords` in your first sync folder), sealed with
+keys that only your sync keys open. The sync takes the files to your other PCs; there is no
+extra account or master password. It needs a sync folder set up first, so the PC has the
+keys. On a PC whose keys are out of date (a device was removed elsewhere), open Sync folders
+once, then Passwords.
+
+- **Logins**: name, user name, password (Generate makes a random one), websites, notes.
+  Changing a password keeps the old one under "Earlier..." (the last 20). Copy password and
+  Copy code clear the clipboard after 30 seconds and keep the copy out of the clipboard
+  history.
+- **One-time codes** (TOTP/HOTP, the 6-digit codes of authenticator apps): paste the setup
+  key a site shows, or its `otpauth://` link; the list shows the current code and how long
+  it's valid.
+- **Passkeys**: Explorer Plus can be a passkey provider of Windows, so Windows' passkey dialog
+  saves new passkeys here and signs in with them, after Windows Hello. That needs Windows 11
+  24H2 or 25H2 with the November 2025 update or later. More... ▸ "Passkeys in Windows..." ▸
+  "Add to Windows" registers a small package for the exe where it is (Windows takes passkey
+  providers only from installed apps; being unsigned, it needs Developer Mode, Settings ▸
+  System ▸ For developers). Then turn Explorer Plus on in Settings ▸ Accounts ▸ Passkeys ▸
+  Advanced options. Passkeys are kept with the passwords, so they reach your other PCs too.
+
+Two PCs changing the same entry at once: the newer change wins and the other password goes
+into "Earlier...". Removing a device or setting a new sync password makes new keys for the
+passwords as well, the next time a PC opens them.
+
 ## Requirements
 
 Windows 10 (1809 or later) or Windows 11, x64.
@@ -169,7 +200,10 @@ shows a picture) in the player, as the registered file types do. `explorer-plus.
 [file]` opens the Notepad (with the file in a tab); a Notepad already open takes it.
 `explorer-plus.exe --sync` runs the sync agent; `--sync-folders` opens the Sync folders
 window alone; `--sync-cli <request> [key=value ...]` talks to the agent (scripts, tests);
-`--screenshot` opens the region picker alone (the agent starts it for Alt+Q).
+`--screenshot` opens the region picker alone (the agent starts it for Alt+Q);
+`--passwords` opens the Passwords window alone. `--passkey-server`, `--passkey-register`,
+`--passkey-unregister` and `--passkey-sync` are for Windows and the passkey package, not
+for typing.
 
 ## Settings
 
@@ -204,7 +238,9 @@ screenshotHotkey=1
 `[tree]` caches the Quick access pins so they show instantly; it is rewritten
 automatically. The Notepad keeps its tabs in `Notepad\session.ini` beside the settings file,
 and each tab's unsaved text in a `note-*.txt` (UTF-16) there; the player keeps its queues in
-`Player\queues.ini`. Sync folders are in `Sync\pairs.ini` (their state in `Sync\pairs\`).
+`Player\queues.ini`. Sync folders are in `Sync\pairs.ini` (their state in `Sync\pairs\`),
+the passwords' folder in `Passwords.ini`. The passkey package's files are in
+`%LOCALAPPDATA%\ExplorerPlus\Passkeys`.
 
 Environment variables (diagnostics and tests):
 
@@ -257,7 +293,8 @@ build\explorer-plus-sync-tests.exe --bench 10000 2048                # sync benc
 
 `ctest` also runs `explorer-plus-sync-tests`: the sync engine, cryptography (published test
 vectors and frozen known answers), keys, the git backend against a local bare repository
-and S3 against an in-process mock. With `EXPLORERPLUS_AZDO_TEST_URL` and
+and S3 against an in-process mock, and the passwords (RFC 4226/6238 one-time code vectors,
+passkey signatures, the vault's merging and re-keying; `--pw` runs only those). With `EXPLORERPLUS_AZDO_TEST_URL` and
 `EXPLORERPLUS_AZDO_TEST_PAT` set, both it and `sync_test.py` also run against that Azure
 DevOps repository, each on a branch of its own that is deleted afterwards.
 
@@ -306,6 +343,8 @@ src/syntax, textops    the Notepad's lexers, JSON / XML formatting; line, case, 
 src/settings, ini, theme, perf, crash   settings.ini, colours and fonts, profiling, crash dumps
 src/cmdline            command line and typed-path text
 src/sync_*             Sync folders: engine, stores (folder, s3, git, azdo), encryption and keys, agent, IPC, UI
+src/pw_*               Passwords: the vault's files, one-time codes, passkeys (P-256, CBOR), Windows passkey provider, UI
+src/form               the themed dialogs of Sync folders and Passwords
 src/crypto*, sigv4, credstore, http, proc   cryptography, AWS signatures, Credential Manager, WinHTTP, child processes
 third_party/monocypher Monocypher (cryptography, CC0 / BSD-2-Clause)
 tests/                 unit tests (ctest)

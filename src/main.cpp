@@ -37,6 +37,8 @@ using std::min;
 #include "player.h"
 #include "imageedit.h"
 #include "screenshot.h"
+#include "pw_passkey.h"
+#include "pw_ui.h"
 #include "assoc.h"
 #include "notepad.h"
 #include "sync_agent.h"
@@ -542,6 +544,7 @@ static void on_command(WORD id) {
         case IDM_MEDIA_TYPES: assoc_dialog(g_main); break;
         case IDM_DEFAULT_FOLDERS: assoc_folders_toggle(g_main); break;
         case IDM_SYNC_FOLDERS: sync_folders_dialog(g_main); break;
+        case IDM_PASSWORDS: passwords_dialog(g_main); break;
         case IDM_NOTEPAD: notepad_open({}); break;
         case IDM_PLAYER: player_show(); break;
 
@@ -1051,6 +1054,8 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         if (sc.sync || sc.syncCli) crash_lean_dumps();
         if (sc.sync) std::_Exit(sync_agent_main(sc.headless));
         if (sc.syncCli) std::_Exit(sync_cli_main(sc.syncArgs));
+        // Windows' passkey provider (pw_passkey.h): helpers that run with the package's identity
+        if (!sc.passkey.empty() && sc.passkey != L"--passkey-server") std::_Exit(passkey_helper_main(sc.passkey));
     }
 
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_WIN95_CLASSES | ICC_TREEVIEW_CLASSES |
@@ -1134,6 +1139,17 @@ int APIENTRY wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int nCmdShow) {
         perf_flush();
         theme_shutdown();
         std::_Exit((int)pm.wParam);
+    }
+    if (!cl.passkey.empty()) {
+        // started by COM for Windows' passkey dialog: its own windows only (which passkey)
+        int code = passkey_server_main();
+        theme_shutdown();
+        std::_Exit(code);
+    }
+    if (cl.passwords) {
+        passwords_dialog(nullptr);
+        theme_shutdown();
+        std::_Exit(0);
     }
     if (cl.syncFolders) {
         // from the sync agent's tray icon: the Sync folders window alone

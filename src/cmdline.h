@@ -12,12 +12,17 @@
 // explorer-plus.exe --sync-folders                             (the Sync folders window alone)
 // explorer-plus.exe --sync-cli <command> [key=value ...]       (one request to the sync agent)
 // explorer-plus.exe --screenshot                               (the region picker alone: Alt+Q via the sync agent)
+// explorer-plus.exe --passwords                                (the Passwords window alone)
+// explorer-plus.exe --passkey-server | --passkey-register | --passkey-unregister | --passkey-sync
+//                                                              (Windows' passkey provider: pw_passkey.h)
 struct CommandLine {
     std::wstring path;             // as given (relative paths: resolved by the caller)
     bool newWindow = false;
     bool play = false;
     bool notepad = false;
     bool screenshot = false;
+    bool passwords = false;
+    std::wstring passkey;          // "--passkey-..." as given
     bool sync = false, headless = false, syncFolders = false, syncCli = false;
     std::vector<std::wstring> syncArgs;    // --sync-cli: everything after it
 };

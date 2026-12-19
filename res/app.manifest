@@ -7,6 +7,9 @@
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
     </dependentAssembly>
   </dependency>
+  <!-- the passkey provider's sparse package (src/pw_passkey.cpp): once the user registers it, the exe
+       runs with its identity. Ignored while no such package is registered, and by older Windows. -->
+  <msix xmlns="urn:schemas-microsoft-com:msix.v1" publisher="CN=Explorer Plus" packageName="RadimZatecka.ExplorerPlus.Passkeys" applicationId="App"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 10 and 11 -->

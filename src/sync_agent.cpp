@@ -627,7 +627,7 @@ private:
 
     // ------------------------------------------------------------------ tray
     static constexpr UINT WM_TRAY = WM_APP + 1;
-    enum { ID_OPEN = 1, ID_SYNC, ID_PAUSE, ID_RESUME, ID_QUIT, ID_FOLDER0 = 100 };
+    enum { ID_OPEN = 1, ID_SYNC, ID_PAUSE, ID_RESUME, ID_QUIT, ID_PASSWORDS, ID_FOLDER0 = 100 };
 
     NOTIFYICONDATAW icon_data() {
         NOTIFYICONDATAW n{ sizeof(n) };
@@ -782,6 +782,7 @@ private:
         AppendMenuW(m, MF_STRING, ID_PAUSE, L"Pause");
         AppendMenuW(m, MF_STRING, ID_RESUME, L"Resume");
         AppendMenuW(m, MF_STRING, ID_OPEN, L"Sync folders...");
+        AppendMenuW(m, MF_STRING, ID_PASSWORDS, L"Passwords...");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit sync");
         POINT pt;
@@ -793,6 +794,7 @@ private:
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         if (id >= ID_FOLDER0 && id < ID_FOLDER0 + roots.size()) ShellExecuteW(nullptr, nullptr, exe, (L"\"" + roots[id - ID_FOLDER0] + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         else if (id == ID_OPEN) ShellExecuteW(nullptr, nullptr, exe, L"--sync-folders", nullptr, SW_SHOWNORMAL);
+        else if (id == ID_PASSWORDS) ShellExecuteW(nullptr, nullptr, exe, L"--passwords", nullptr, SW_SHOWNORMAL);
         else if (id == ID_QUIT) PostMessageW(m_hwnd, WM_CLOSE, 0, 0);
         else if (id == ID_SYNC || id == ID_PAUSE || id == ID_RESUME) {
             syncipc::Msg q = syncipc::request(id == ID_SYNC ? "sync-now" : id == ID_PAUSE ? "pause" : "resume");

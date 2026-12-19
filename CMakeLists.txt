@@ -52,6 +52,8 @@ set(EP_SYNC_CORE_SOURCES
     src/sync_config.cpp
     src/sync_ipc.cpp
     src/sigv4.cpp
+    src/pw_core.cpp
+    src/pw_vault.cpp
 )
 set(EP_SYNC_LIBS bcrypt winhttp advapi32 credui normaliz shell32 ole32 uuid)
 set_source_files_properties(third_party/monocypher/monocypher.c src/crypto.cpp src/crypto_file.cpp src/crypto_names.cpp
@@ -61,6 +63,9 @@ add_executable(explorer-plus WIN32
     ${EP_SYNC_CORE_SOURCES}
     src/sync_agent.cpp
     src/sync_ui.cpp
+    src/form.cpp
+    src/pw_ui.cpp
+    src/pw_passkey.cpp
     src/appstate.cpp
     src/shell_utils.cpp
     src/main.cpp
@@ -169,7 +174,7 @@ else()
 endif()
 
 target_link_libraries(explorer-plus PRIVATE
-    comctl32 shell32 ole32 oleaut32 shlwapi uuid uxtheme comdlg32 gdi32 user32 propsys windowscodecs gdiplus dwmapi msimg32 oleacc
+    comctl32 shell32 ole32 oleaut32 shlwapi uuid uxtheme comdlg32 gdi32 user32 propsys windowscodecs gdiplus dwmapi msimg32 oleacc ncrypt
     ${EP_SYNC_LIBS}
     # Media Foundation's GUIDs (static); mf.dll / mfplat.dll themselves load on first use
     mfuuid)
@@ -190,7 +195,7 @@ if(EXPLORERPLUS_TESTS)
     add_test(NAME fuzz COMMAND explorer-plus-tests --fuzz 400000)
 
     # the sync feature: crypto (published vectors), file format, names, planner, engine, stores
-    add_executable(explorer-plus-sync-tests tests/sync_tests.cpp tests/sync_engine_tests.cpp tests/sync_crypt_tests.cpp tests/sync_git_tests.cpp tests/sync_azdo_tests.cpp tests/sync_s3_tests.cpp tests/sync_bench.cpp ${EP_SYNC_CORE_SOURCES})
+    add_executable(explorer-plus-sync-tests tests/sync_tests.cpp tests/sync_engine_tests.cpp tests/sync_crypt_tests.cpp tests/sync_git_tests.cpp tests/sync_azdo_tests.cpp tests/sync_s3_tests.cpp tests/sync_bench.cpp tests/pw_tests.cpp ${EP_SYNC_CORE_SOURCES})
     target_include_directories(explorer-plus-sync-tests PRIVATE src)
     target_compile_options(explorer-plus-sync-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     target_compile_definitions(explorer-plus-sync-tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)

@@ -46,6 +46,9 @@ CommandLine parse_command_line(const wchar_t* cmdline) {
         if (lstrcmpiW(a, L"--headless") == 0) { out.headless = true; continue; }
         if (lstrcmpiW(a, L"--sync-folders") == 0) { out.syncFolders = true; continue; }
         if (lstrcmpiW(a, L"--screenshot") == 0) { out.screenshot = true; continue; }
+        if (lstrcmpiW(a, L"--passwords") == 0) { out.passwords = true; continue; }
+        if (_wcsnicmp(a, L"--passkey-", 10) == 0) { out.passkey = a; CharLowerW(out.passkey.data()); continue; }
+        if (lstrcmpiW(a, L"-Embedding") == 0) continue;     // (COM's, starting --passkey-server)
         if (lstrcmpiW(a, L"--sync-cli") == 0) {
             out.syncCli = true;
             for (++i; i < args.size(); ++i) out.syncArgs.push_back(args[i]);
