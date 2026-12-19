@@ -4,9 +4,8 @@
 #include <propkey.h>
 #include <propvarutil.h>
 #include <wincodec.h>
-#include <condition_variable>
+#include <atomic>
 #include <mutex>
-#include <thread>
 
 namespace {
 
@@ -185,43 +184,48 @@ void read_cover(IWICImagingFactory* wic, const std::wstring& path, int maxPx, Me
 }
 
 // ------------------------------------------------------------------
-// the thread: the newest request only
+// the player's pool: the newest request only (a drain per request takes whatever is newest;
+// a cancelled one drops its note). Reads one at a time: read_cover keeps the album's cover
+// between tracks
 // ------------------------------------------------------------------
-struct Job { HWND notify; UINT msg; unsigned id; std::wstring path; int maxPx; };
+struct Request { HWND notify; UINT msg; unsigned id; std::wstring path; int maxPx; };
 std::mutex s_mx;
-std::condition_variable s_cv;
-std::unique_ptr<Job> s_job;
-bool s_running = false;
+std::unique_ptr<Request> s_next;        // the newest request not read yet
+std::mutex s_readMx;
 
-void worker() {
-    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IWICImagingFactory* wic = nullptr;
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-    for (;;) {
-        std::unique_ptr<Job> job;
-        {
-            std::unique_lock<std::mutex> lk(s_mx);
-            s_cv.wait(lk, [] { return s_job != nullptr; });
-            job = std::move(s_job);
-        }
-        auto* note = new MediaInfoNote{ job->id, {} };
-        if (!media_url(job->path)) {          // (a stream: no tags, no folder, nothing to fetch)
-            read_tags(job->path, note->info);
-            read_cover(wic, job->path, job->maxPx, note->info);
-        }
-        if (!PostMessageW(job->notify, job->msg, 0, (LPARAM)note)) delete note;
+void read_newest(const std::atomic<bool>& cancelled) {
+    std::unique_ptr<Request> job;
+    {
+        std::lock_guard<std::mutex> lk(s_mx);
+        job = std::move(s_next);
     }
-    (void)co;                               // (the thread lives as long as the process)
+    if (!job || cancelled) return;
+    auto* note = new MediaInfoNote{ job->id, {} };
+    if (!media_url(job->path)) {          // (a stream: no tags, no folder, nothing to fetch)
+        std::lock_guard<std::mutex> rk(s_readMx);
+        IWICImagingFactory* wic = nullptr;
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+        read_tags(job->path, note->info);
+        read_cover(wic, job->path, job->maxPx, note->info);
+        if (wic) wic->Release();
+    }
+    if (cancelled || !PostMessageW(job->notify, job->msg, 0, (LPARAM)note)) delete note;
 }
 
 } // namespace
 
 void media_info_request(HWND notify, UINT msg, unsigned id, const std::wstring& path, int maxCoverPx) {
-    std::lock_guard<std::mutex> lk(s_mx);
-    s_job = std::make_unique<Job>(Job{ notify, msg, id, path, maxCoverPx });
-    if (!s_running) {
-        s_running = true;
-        std::thread(worker).detach();
+    {
+        std::lock_guard<std::mutex> lk(s_mx);
+        s_next = std::make_unique<Request>(Request{ notify, msg, id, path, maxCoverPx });
     }
-    s_cv.notify_one();
+    media_pool().submit([](const std::atomic<bool>& cancelled) { read_newest(cancelled); }, PoolLane::Urgent);
+}
+
+// the file's own gain tag (its head is read: ID3v2, FLAC and Ogg comments), as the track's loudness
+bool media_loudness_tag(const std::wstring& path, double& lufs) {
+    if (media_url(path)) return false;
+    std::string head;
+    if (!media_read_file(path, head, (size_t)4 << 20)) return false;
+    return tags_loudness((const uint8_t*)head.data(), head.size(), lufs);
 }

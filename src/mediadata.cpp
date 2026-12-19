@@ -1,8 +1,14 @@
 #include "mediadata.h"
+#include <windows.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <cwchar>
 #include <cwctype>
+#include <map>
+#include <thread>
 
 static std::wstring lower(std::wstring s) {
     for (auto& c : s) c = (wchar_t)towlower(c);
@@ -645,4 +651,488 @@ bool opus_head_from_dops(const uint8_t* desc, size_t size, uint8_t head[19]) {
         return true;
     }
     return false;
+}
+
+// ------------------------------------------------------------------
+// tags' loudness
+// ------------------------------------------------------------------
+static std::wstring trim_ws(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t"), z = s.find_last_not_of(L" \t");
+    return a == std::wstring::npos ? std::wstring() : s.substr(a, z - a + 1);
+}
+
+double lufs_from_replaygain(double gainDb) { return -18.0 - gainDb; }
+double lufs_from_r128(long long q78) { return -23.0 - (double)q78 / 256.0; }
+
+bool parse_gain_db(const std::wstring& in, double& db) {
+    std::wstring s = trim_ws(in);
+    if (s.size() >= 2 && lower(s.substr(s.size() - 2)) == L"db") s = trim_ws(s.substr(0, s.size() - 2));
+    size_t i = 0;
+    bool neg = false;
+    if (i < s.size() && (s[i] == L'+' || s[i] == L'-')) { neg = s[i] == L'-'; ++i; }
+    double v = 0, scale = 0.1;
+    int digits = 0;
+    bool dot = false;
+    for (; i < s.size(); ++i) {
+        wchar_t c = s[i];
+        if (c >= L'0' && c <= L'9') {
+            ++digits;
+            if (!dot) v = v * 10 + (c - L'0');
+            else { v += (c - L'0') * scale; scale *= 0.1; }
+        } else if (c == L'.' && !dot) {
+            dot = true;
+        } else {
+            return false;
+        }
+    }
+    if (!digits) return false;
+    db = neg ? -v : v;
+    return true;
+}
+
+using CommentList = std::vector<std::pair<std::wstring, std::wstring>>;   // (name, value)
+
+static std::wstring utf8_wide(const std::string& s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n > 0 ? (size_t)n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+static size_t synchsafe(const uint8_t* p) {
+    return (size_t)(p[0] & 0x7F) << 21 | (size_t)(p[1] & 0x7F) << 14 | (size_t)(p[2] & 0x7F) << 7 | (size_t)(p[3] & 0x7F);
+}
+static size_t be32(const uint8_t* p) { return (size_t)p[0] << 24 | (size_t)p[1] << 16 | (size_t)p[2] << 8 | p[3]; }
+static size_t le32(const uint8_t* p) { return (size_t)p[0] | (size_t)p[1] << 8 | (size_t)p[2] << 16 | (size_t)p[3] << 24; }
+
+// an ID3 text: encoding 0 Latin-1, 1 UTF-16 with its BOM, 2 UTF-16 big-endian, 3 UTF-8; cut at
+// the first NUL, trailing blanks taken out
+static std::wstring id3_text(uint8_t enc, const uint8_t* p, size_t n) {
+    std::wstring out;
+    if (enc == 1 || enc == 2) {
+        bool be = enc == 2;
+        if (enc == 1 && n >= 2 && p[0] == 0xFE && p[1] == 0xFF) { be = true; p += 2; n -= 2; }
+        else if (enc == 1 && n >= 2 && p[0] == 0xFF && p[1] == 0xFE) { p += 2; n -= 2; }
+        for (size_t i = 0; i + 1 < n; i += 2)
+            out += (wchar_t)(be ? (p[i] << 8 | p[i + 1]) : (p[i + 1] << 8 | p[i]));
+    } else if (enc == 3) {
+        out = utf8_wide(std::string((const char*)p, n));
+    } else {
+        for (size_t i = 0; i < n; ++i) out += (wchar_t)p[i];
+    }
+    if (size_t z = out.find(L'\0'); z != std::wstring::npos) out.resize(z);
+    while (!out.empty() && out.back() == L' ') out.pop_back();
+    return out;
+}
+
+// a TXXX frame: its description (the name) and its value, each after a terminator (two NULs
+// in the wide encodings, aligned)
+static void id3_txxx(const uint8_t* p, size_t n, CommentList& out) {
+    if (n < 2) return;
+    const uint8_t enc = p[0];
+    const bool wide = enc == 1 || enc == 2;
+    size_t d = 1, v = 0;
+    if (wide) {
+        for (d = 1; d + 1 < n && !(p[d] == 0 && p[d + 1] == 0); d += 2) {}
+        if (d + 1 >= n) return;
+        v = d + 2;
+    } else {
+        for (d = 1; d < n && p[d] != 0; ++d) {}
+        if (d >= n) return;
+        v = d + 1;
+    }
+    std::wstring name = id3_text(enc, p + 1, d - 1);
+    if (!name.empty()) out.push_back({ name, id3_text(enc, p + v, v < n ? n - v : 0) });
+}
+
+static void id3_comments(const uint8_t* d, size_t n, CommentList& out) {
+    if (n < 10 || std::memcmp(d, "ID3", 3) != 0 || d[3] < 3 || d[3] > 4) return;    // (2.3 and 2.4 only)
+    const unsigned ver = d[3];
+    size_t p = 10;
+    const size_t end = std::min(n, 10 + synchsafe(d + 6));
+    if ((d[5] & 0x40) != 0 && p + 4 <= end)                 // an extended header to skip
+        p += ver == 4 ? synchsafe(d + p) : 4 + be32(d + p);
+    // (the header's unsynchronisation flag: every frame's data is unsynchronised)
+    const bool tagUnsync = (d[5] & 0x80) != 0;
+    while (p + 10 <= end) {
+        if (d[p] == 0) break;                               // padding
+        const bool txxx = std::memcmp(d + p, "TXXX", 4) == 0;
+        const size_t len = ver == 4 ? synchsafe(d + p + 4) : be32(d + p + 4);
+        // the format flags (the frame header's second flag byte): 2.4 has compression 0x08,
+        // encryption 0x04, unsynchronisation 0x02, a data length indicator 0x01; 2.3 has
+        // compression 0x80, encryption 0x40
+        const uint8_t f = d[p + 9];
+        const bool compressed = ver == 4 ? (f & 0x08) != 0 : (f & 0x80) != 0;
+        const bool encrypted = ver == 4 ? (f & 0x04) != 0 : (f & 0x40) != 0;
+        const bool dataLen = ver == 4 && (f & 0x01) != 0;
+        const bool unsync = tagUnsync || (ver == 4 && (f & 0x02) != 0);
+        p += 10;
+        if (len > end - p) break;
+        // (a compressed or encrypted frame can't be read here: left out)
+        if (txxx && !compressed && !encrypted) {
+            const uint8_t* body = d + p;
+            size_t blen = len;
+            if (dataLen && blen >= 4) { body += 4; blen -= 4; }     // (the length it had decoded: not needed)
+            std::vector<uint8_t> plain;
+            if (unsync) {                                             // (FF 00 back to FF)
+                plain.reserve(blen);
+                for (size_t i = 0; i < blen; ++i) {
+                    plain.push_back(body[i]);
+                    if (body[i] == 0xFF && i + 1 < blen && body[i + 1] == 0) ++i;
+                }
+                body = plain.data();
+                blen = plain.size();
+            }
+            id3_txxx(body, blen, out);
+        }
+        p += len;
+    }
+}
+
+// a Vorbis comment block (little-endian lengths): the vendor string, then "NAME=value" entries
+static void vorbis_comments(const uint8_t* d, size_t n, CommentList& out) {
+    size_t p = 0;
+    auto read32 = [&](size_t& at) -> size_t {
+        if (n - at < 4) return SIZE_MAX;
+        size_t v = le32(d + at);
+        at += 4;
+        return v;
+    };
+    size_t vendor = read32(p);
+    if (vendor == SIZE_MAX || vendor > n - p) return;
+    p += vendor;
+    size_t count = read32(p);
+    for (size_t k = 0; k < count && k < 10000; ++k) {
+        size_t len = read32(p);
+        if (len == SIZE_MAX || len > n - p) break;
+        std::string s((const char*)d + p, len);
+        p += len;
+        size_t eq = s.find('=');
+        if (eq != std::string::npos) out.push_back({ utf8_wide(s.substr(0, eq)), utf8_wide(s.substr(eq + 1)) });
+    }
+}
+
+// ReplayGain first, then R128 (the name's case aside)
+static bool comment_loudness(const CommentList& c, double& lufs) {
+    for (auto& [name, value] : c) {
+        double db = 0;
+        if (lower(name) == L"replaygain_track_gain" && parse_gain_db(value, db)) { lufs = lufs_from_replaygain(db); return true; }
+    }
+    for (auto& [name, value] : c) {
+        if (lower(name) != L"r128_track_gain") continue;
+        wchar_t* end = nullptr;
+        long long q = wcstoll(value.c_str(), &end, 10);
+        if (end != value.c_str()) { lufs = lufs_from_r128(q); return true; }
+    }
+    return false;
+}
+
+static bool flac_loudness(const uint8_t* d, size_t n, double& lufs) {
+    CommentList c;
+    size_t p = 4;                                           // after "fLaC": the metadata blocks
+    while (p + 4 <= n) {
+        const bool last = (d[p] & 0x80) != 0;
+        const unsigned type = d[p] & 0x7F;
+        const size_t len = (size_t)d[p + 1] << 16 | (size_t)d[p + 2] << 8 | d[p + 3];
+        p += 4;
+        if (len > n - p) break;
+        if (type == 4) { vorbis_comments(d + p, len, c); break; }
+        p += len;
+        if (last) break;
+    }
+    return comment_loudness(c, lufs);
+}
+
+// the comment packet ("OpusTags", or Vorbis's \x03vorbis) among the first few packets of the
+// pages
+static bool ogg_loudness(const uint8_t* d, size_t n, double& lufs) {
+    std::vector<uint8_t> packet;                            // (one being built across the segments)
+    size_t p = 0;
+    int packets = 0;
+    while (packets < 8 && p + 27 <= n && std::memcmp(d + p, "OggS", 4) == 0) {
+        const size_t segs = d[p + 26];
+        if (p + 27 + segs > n) break;
+        size_t at = p + 27 + segs;
+        for (size_t k = 0; k < segs; ++k) {
+            const size_t seg = d[p + 27 + k];
+            if (n - at < seg) return false;                 // (a page cut short)
+            packet.insert(packet.end(), d + at, d + at + seg);
+            at += seg;
+            if (seg == 255) continue;                       // (the packet goes on)
+            const uint8_t* body = nullptr;
+            size_t bodyLen = 0;
+            if (packet.size() >= 8 && std::memcmp(packet.data(), "OpusTags", 8) == 0) { body = packet.data() + 8; bodyLen = packet.size() - 8; }
+            else if (packet.size() >= 7 && packet[0] == 3 && std::memcmp(packet.data() + 1, "vorbis", 6) == 0) { body = packet.data() + 7; bodyLen = packet.size() - 7; }
+            if (body) {
+                CommentList c;
+                vorbis_comments(body, bodyLen, c);
+                return comment_loudness(c, lufs);
+            }
+            packet.clear();
+            ++packets;
+        }
+        p = at;
+    }
+    return false;
+}
+
+bool tags_loudness(const uint8_t* d, size_t n, double& lufs) {
+    if (!d || n < 4) return false;
+    if (std::memcmp(d, "fLaC", 4) == 0) return flac_loudness(d, n, lufs);
+    if (std::memcmp(d, "OggS", 4) == 0) return ogg_loudness(d, n, lufs);
+    CommentList c;
+    id3_comments(d, n, c);
+    return comment_loudness(c, lufs);
+}
+
+// ------------------------------------------------------------------
+// files the player keeps, and the background work
+// ------------------------------------------------------------------
+bool media_file_stamp(const std::wstring& path, unsigned long long& size, long long& written) {
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return false;
+    size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    written = (long long)(((unsigned long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime);
+    return true;
+}
+
+long long media_now_stamp() {
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    return (long long)(((unsigned long long)ft.dwHighDateTime << 32) | ft.dwLowDateTime);
+}
+
+bool media_read_file(const std::wstring& file, std::string& raw, size_t maxBytes) {
+    raw.clear();
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0;
+    if (ok) {
+        size_t want = (size_t)std::min<unsigned long long>((unsigned long long)size.QuadPart, (unsigned long long)maxBytes);
+        raw.resize(want);
+        DWORD got = 0;
+        ok = want == 0 || (ReadFile(h, raw.data(), (DWORD)want, &got, nullptr) && got == want);
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+struct WorkPool::State {
+    std::mutex mx;
+    std::condition_variable cv, idle;
+    std::deque<Job> urgent, normal, low;
+    unsigned want = 0;                  // threads to run
+    unsigned spawned = 0;               // threads started (and not yet ended)
+    unsigned running = 0;               // jobs in progress
+    unsigned runNormal = 0, runLow = 0; // (of those: per lane)
+    bool stop = false;
+    std::atomic<bool> cancelled{ false };
+
+    // (under mx) a job can start now
+    bool can_start() const {
+        if (!urgent.empty()) return true;
+        if (!normal.empty() && runNormal == 0) return true;
+        unsigned lowCap = want > 2 ? want - 2 : 1;
+        return !low.empty() && runLow < lowCap;
+    }
+};
+
+WorkPool::WorkPool(unsigned threads, ThreadHook threadStart, ThreadHook threadEnd)
+    : m_st(std::make_shared<State>()), m_threads(std::max(1u, threads)), m_start(threadStart), m_end(threadEnd) {
+    m_st->want = m_threads;
+}
+
+WorkPool::~WorkPool() { shutdown(0); }
+
+void WorkPool::run(std::shared_ptr<State> st, ThreadHook start, ThreadHook end) {
+    if (start) start();
+    for (;;) {
+        Job job;
+        int lane = 0;                                       // (0 urgent, 1 normal, 2 low: as taken)
+        {
+            std::unique_lock<std::mutex> lk(st->mx);
+            st->cv.wait(lk, [&] { return st->stop || st->can_start(); });
+            if (st->stop) break;
+            if (!st->urgent.empty()) {
+                job = std::move(st->urgent.front());
+                st->urgent.pop_front();
+            } else if (!st->normal.empty() && st->runNormal == 0) {
+                job = std::move(st->normal.front());
+                st->normal.pop_front();
+                lane = 1;
+                ++st->runNormal;
+            } else {
+                job = std::move(st->low.front());
+                st->low.pop_front();
+                lane = 2;
+                ++st->runLow;
+            }
+            ++st->running;
+        }
+        try { job(st->cancelled); } catch (...) {}          // (a job that throws: dropped, the thread goes on)
+        {
+            std::lock_guard<std::mutex> lk(st->mx);
+            --st->running;
+            if (lane == 1) --st->runNormal;
+            else if (lane == 2) --st->runLow;
+        }
+        st->cv.notify_all();                                // (a lane may have room now)
+        st->idle.notify_all();
+    }
+    if (end) end();
+}
+
+void WorkPool::submit(Job job, PoolLane lane) {
+    std::shared_ptr<State> st;
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        st = m_st;
+    }
+    bool spawn = false;
+    {
+        std::lock_guard<std::mutex> lk(st->mx);
+        (lane == PoolLane::Urgent ? st->urgent : lane == PoolLane::Normal ? st->normal : st->low).push_back(std::move(job));
+        if (st->spawned < st->want) { ++st->spawned; spawn = true; }
+    }
+    st->cv.notify_all();                                    // (one whose lane is full may be the first woken)
+    if (!spawn) return;
+    try {
+        std::thread([st, start = m_start, end = m_end] { run(st, start, end); }).detach();   // (the state kept alive by the thread)
+    } catch (...) {
+        std::lock_guard<std::mutex> lk(st->mx);
+        --st->spawned;                                      // (the next submit tries again)
+    }
+}
+
+void WorkPool::shutdown(unsigned waitMs) {
+    std::shared_ptr<State> old;
+    {
+        std::lock_guard<std::mutex> lk(m_mx);
+        old = m_st;
+        m_st = std::make_shared<State>();                   // (later submits: a pool of its own)
+        m_st->want = m_threads;
+    }
+    {
+        std::lock_guard<std::mutex> lk(old->mx);
+        old->stop = true;
+        old->cancelled = true;
+        old->urgent.clear();
+        old->normal.clear();
+        old->low.clear();
+    }
+    old->cv.notify_all();
+    std::unique_lock<std::mutex> lk(old->mx);
+    old->idle.wait_for(lk, std::chrono::milliseconds(waitMs), [&] { return old->running == 0; });
+}
+
+namespace {
+
+// the writer: one thread, the files' texts queued by name; the latest of a file replaces the
+// one queued. s_fileMx: one write of a file at a time (the writer's, or one made here); a
+// writer takes its text under it, so a text made here after the one it took is the one written
+std::mutex s_wMx;
+std::condition_variable s_wCv, s_wDone;
+std::map<std::wstring, std::pair<std::wstring, bool>> s_wPending;   // file -> (text, bak)
+bool s_wBusy = false;                   // a text taken, not written yet
+bool s_wStarted = false;
+std::timed_mutex s_fileMx;
+std::map<std::wstring, std::wstring> s_wWritten;                    // (under s_fileMx) each file's text as last written
+
+// UTF-16 with its BOM, as the settings file: written beside, then moved over (a power cut
+// leaves the old one); bak: the old one kept as .bak
+bool write_text(const std::wstring& file, const std::wstring& text, bool bak) {
+    std::wstring tmp = file + L".tmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD put = 0, size = (DWORD)(text.size() * sizeof(wchar_t));
+    bool ok = WriteFile(h, "\xFF\xFE", 2, &put, nullptr) && put == 2 && WriteFile(h, text.data(), size, &put, nullptr) && put == size;
+    // (on the disk before it replaces the old one)
+    if (ok) ok = FlushFileBuffers(h) != 0;
+    CloseHandle(h);
+    if (ok) {
+        std::wstring b = file + L".bak";
+        ok = (bak && ReplaceFileW(file.c_str(), tmp.c_str(), b.c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) ||
+             MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+// (under s_fileMx) the text written unless the file has it already
+bool write_if_new(const std::wstring& file, const std::wstring& text, bool bak) {
+    auto it = s_wWritten.find(file);
+    if (it != s_wWritten.end() && it->second == text) return true;
+    if (!write_text(file, text, bak)) return false;
+    s_wWritten[file] = text;
+    return true;
+}
+
+void writer_run() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(s_wMx);
+            s_wCv.wait(lk, [] { return !s_wPending.empty(); });
+        }
+        std::lock_guard<std::timed_mutex> fl(s_fileMx);
+        std::wstring file, text;
+        bool bak = false;
+        {
+            std::lock_guard<std::mutex> lk(s_wMx);
+            if (s_wPending.empty()) continue;               // (taken by a write made here)
+            auto it = s_wPending.begin();
+            file = it->first;
+            text = std::move(it->second.first);
+            bak = it->second.second;
+            s_wPending.erase(it);
+            s_wBusy = true;
+        }
+        write_if_new(file, text, bak);
+        {
+            std::lock_guard<std::mutex> lk(s_wMx);
+            s_wBusy = false;
+        }
+        s_wDone.notify_all();
+    }
+}
+
+} // namespace
+
+void media_write_later(const std::wstring& file, std::wstring text, bool bak) {
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lk(s_wMx);
+        s_wPending[file] = { std::move(text), bak };
+        if (!s_wStarted) { s_wStarted = true; start = true; }
+    }
+    if (start) {
+        try {
+            std::thread(writer_run).detach();
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(s_wMx);
+            s_wStarted = false;                             // (the text waits for the next call)
+        }
+    }
+    s_wCv.notify_one();
+}
+
+bool media_writes_wait(unsigned waitMs) {
+    std::unique_lock<std::mutex> lk(s_wMx);
+    return s_wDone.wait_for(lk, std::chrono::milliseconds(waitMs), [] { return s_wPending.empty() && !s_wBusy; });
+}
+
+bool media_write_now(const std::wstring& file, const std::wstring& text, bool bak, unsigned waitMs) {
+    {
+        std::lock_guard<std::mutex> lk(s_wMx);
+        s_wPending[file] = { text, bak };                   // (the latest text: the writer's pending one is this)
+    }
+    std::unique_lock<std::timed_mutex> fl(s_fileMx, std::defer_lock);
+    // (in use past waitMs: the writer has it and writes this text as the pending one)
+    if (!fl.try_lock_for(std::chrono::milliseconds(waitMs))) return false;
+    {
+        std::lock_guard<std::mutex> lk(s_wMx);
+        s_wPending.erase(file);
+    }
+    return write_if_new(file, text, bak);
 }

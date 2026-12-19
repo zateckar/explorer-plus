@@ -1278,8 +1278,83 @@ if (u.WindowFromPoint(p) or 0) == hdr:
           (w0, w1))
 else:
     skip('a column sized to fit changes only that column', 'the header is covered at %s' % ((p.x, p.y),))
+
+# both lists on one folder: a column resized or moved in one is so in the other, and a save from
+# the other keeps it (its own older set once won); Name can't be moved from the front
+_k32 = ctypes.windll.kernel32
+_k32.OpenProcess.restype = W.HANDLE
+_k32.VirtualAllocEx.restype = ctypes.c_void_p
+_k32.VirtualAllocEx.argtypes = [W.HANDLE, ctypes.c_void_p, ctypes.c_size_t, W.DWORD, W.DWORD]
+_k32.VirtualFreeEx.argtypes = [W.HANDLE, ctypes.c_void_p, ctypes.c_size_t, W.DWORD]
+_k32.ReadProcessMemory.argtypes = [W.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+def column_order(lst):
+    n = send(send(lst, 0x101F, 0, 0), 0x1200, 0, 0)
+    hp = _k32.OpenProcess(0x0008 | 0x0010 | 0x0020, False, app.proc.pid)
+    mem = _k32.VirtualAllocEx(hp, None, 4096, 0x3000, 0x04)
+    send(lst, 0x103B, n, mem)                                          # LVM_GETCOLUMNORDERARRAY
+    buf = ctypes.create_string_buffer(4 * n)
+    _k32.ReadProcessMemory(hp, mem, buf, 4 * n, None)
+    _k32.VirtualFreeEx(hp, mem, 0, 0x8000)
+    _k32.CloseHandle(hp)
+    return list(struct.unpack('<%di' % n, buf.raw))
+def shown_widths(lst):                                                 # in display order
+    w = column_widths(lst)
+    return [w[i] for i in column_order(lst)]
+def header_drag(lst, x0, x1):
+    """a press on the list's header at x0 (header client), dragged to x1 and let go; False when
+    something else is at that point"""
+    h = send(lst, 0x101F, 0, 0)
+    a = W.POINT(x0, 8); u.ClientToScreen(h, ctypes.byref(a))
+    b = W.POINT(x1, 8); u.ClientToScreen(h, ctypes.byref(b))
+    glide_to(a.x, a.y)
+    if (u.WindowFromPoint(a) or 0) != h:
+        return False
+    u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.05)
+    glide_to(a.x + (5 if b.x > a.x else -5), a.y, 3); glide_to(b.x, b.y, 12); time.sleep(0.05)
+    u.mouse_event(0x0004, 0, 0, 0, 0); time.sleep(0.6)
+    return True
+lp = caption_point(app.list)
+u.PostMessageW(app.hwnd, 0x0201, 1, lp); u.PostMessageW(app.hwnd, 0x0202, 0, lp)     # the first list active
+time.sleep(0.3)
+app.go(dual)
+if wait_for(lambda: app.item_count() == len(os.listdir(dual)) and count2() == len(os.listdir(dual)), 5):
+    sw = shown_widths(app.list)
+    # Name narrower by about half (the next columns then in view in a list half the window wide)
+    ok = header_drag(app.list, sw[0] - 2, max(sw[0] // 2, 90))
+    if ok:
+        check('both lists on one folder: a column resized in one is so in the other',
+              wait_for(lambda: shown_widths(app.list) == shown_widths(list2) and shown_widths(app.list) != sw, 3),
+              (sw, shown_widths(app.list), shown_widths(list2)))
+        # (the second column narrowed too: the third's header then in view, to be moved)
+        ok = len(sw) >= 3 and header_drag(app.list, sum(shown_widths(app.list)[:2]) - 2, shown_widths(app.list)[0] + 70)
+        o, sw = column_order(app.list), shown_widths(app.list)
+        ok = ok and header_drag(app.list, sw[0] + sw[1] + min(sw[2], 120) // 2, sw[0] + 8)
+        if ok:
+            check('... a column moved in one is so in the other',
+                  wait_for(lambda: column_order(app.list) == column_order(list2) and column_order(app.list) != o, 3),
+                  (o, column_order(app.list), column_order(list2)))
+            o, sw = column_order(app.list), shown_widths(app.list)
+            ok = header_drag(app.list, sw[0] + sw[1] // 2, 4)
+            check('... a column dropped before Name is refused', ok and column_order(app.list) == o, (o, column_order(app.list)))
+            d2 = shown_widths(list2)
+            ok = header_drag(list2, d2[0] - 2, d2[0] - 19)
+            check('... a resize in the other list keeps the first one\'s order and widths',
+                  ok and wait_for(lambda: shown_widths(app.list) == shown_widths(list2)
+                                  and column_order(app.list) == column_order(list2) == o, 3),
+                  (shown_widths(app.list), shown_widths(list2), column_order(app.list), column_order(list2), o))
+    if not ok:
+        skip('both lists on one folder: columns kept in step', 'the header is covered')
+    lp = caption_point(app.list)                                       # (a press on the second list's
+    u.PostMessageW(app.hwnd, 0x0201, 1, lp); u.PostMessageW(app.hwnd, 0x0202, 0, lp)     # header made it active)
+    wait_for(lambda: focused() == app.list, 3)
+    app.command(IDM['BACK'])
+else:
+    check('both lists on one folder', False, (app.item_count(), count2()))
+check('... Back: the first list on its own folder again', wait_for(lambda: app.item_count() == n_data, 5),
+      (app.item_count(), n_data))
 u.SetCursorPos(pointer.x, pointer.y)
 widths_before_restart = column_widths(app.list)
+dual_before_restart = shown_widths(list2)
 
 # the navigation pane scrolled away from the current folder: it comes back there after a restart
 def tree_top():
@@ -1301,6 +1376,9 @@ check('the splitters are where they were after restart',
 check('the column widths are as they were after restart',
       wait_for(lambda: column_widths(app.list) == widths_before_restart, 3),
       (widths_before_restart, column_widths(app.list)))
+check('... and the second list\'s columns (set from both lists) too',
+      wait_for(lambda: u.IsWindowVisible(list2) and shown_widths(list2) == dual_before_restart, 3),
+      (dual_before_restart, shown_widths(list2)))
 app.command(IDM['TEXT_RESET']); time.sleep(0.5)
 check('Reset text size', row_h() == rows0, (row_h(), rows0))
 check('the sort order is remembered after restart', wait_for(lambda: app.item_text(0) == first_desc, 3),

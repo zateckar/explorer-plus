@@ -57,7 +57,9 @@ struct ApngFrame {
     bool over = false;
     std::vector<uint8_t> png;
 };
-bool apng_split(const uint8_t* data, size_t size, int& canvasW, int& canvasH, std::vector<ApngFrame>& frames);
+// `truncated` (if given) says whether frames past the caps were left out
+bool apng_split(const uint8_t* data, size_t size, int& canvasW, int& canvasH, std::vector<ApngFrame>& frames,
+                bool* truncated = nullptr);
 // how long a frame shows (ms): what the file says, but browsers' 100 ms for 0..10 ms
 int anim_delay(int ms);
 

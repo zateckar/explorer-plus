@@ -12,11 +12,14 @@
 #include "syntax.h"
 #include "textops.h"
 #include "openorder.h"
+#include "scale.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int s_failed = 0, s_run = 0;
@@ -94,6 +97,45 @@ static void ini_set_erase() {
         IniDoc back = ini_parse(ini_serialize(q));
         CHECK(back.get(L"s", L"k") && *back.get(L"s", L"k") == v);
     }
+}
+
+// sizes the user sets, kept in 96-dpi units: what is shown stays what was set, saved and
+// read back any number of times, at every DPI and text size
+static void scaling() {
+    const int dpis[] = { 96, 120, 144, 168, 192, 216, 240, 288 };
+    const int pcts[] = { 80, 90, 100, 110, 125, 150, 175, 200 };
+    int bad = 0;
+    for (int dpi : dpis)
+        for (int pct : pcts) {
+            for (int px = 1; px <= 1500 && bad < 5; ++px) {
+                int w = scale_unscaled(px, dpi, pct);
+                // the smallest value showing at least px
+                if (scale_px(w, dpi, pct) < px || (w > 1 && scale_px(w - 1, dpi, pct) >= px)) {
+                    std::printf("  unscaled: dpi %d, %d %%, %d px -> %d\n", dpi, pct, px, w);
+                    ++bad;
+                }
+            }
+            for (int w0 = 1; w0 <= 1200 && bad < 5; ++w0) {
+                int px = scale_px(w0, dpi, pct);
+                // untouched: read back from the screen, kept exactly
+                if (scale_kept(px, w0, dpi, pct) != w0) { std::printf("  kept: dpi %d, %d %%, %d\n", dpi, pct, w0); ++bad; }
+                // a value that went through the screen shows the same, and stays put from then on
+                int w1 = scale_unscaled(px, dpi, pct), w2 = scale_unscaled(scale_px(w1, dpi, pct), dpi, pct);
+                if (scale_px(w1, dpi, pct) != px || w2 != w1) {
+                    std::printf("  round trip: dpi %d, %d %%, %d -> %d -> %d\n", dpi, pct, w0, w1, w2);
+                    ++bad;
+                }
+            }
+        }
+    CHECK(bad == 0);
+    CHECK(scale_unscaled(0, 144, 100) == 1 && scale_unscaled(5, 144, 100, 180) == 180);   // (the least kept)
+    // the divider between two lists: back where it was put, for every position on wide screens
+    int splitBad = 0;
+    for (int width : { 300, 1000, 1917, 3840, 7680 })
+        for (int x = 0; x <= width; ++x)
+            if (split_x(split_of(x, width), width) != x) ++splitBad;
+    CHECK(splitBad == 0);
+    CHECK(split_of(10, 0) == 5000);
 }
 
 static void ini_keys() {
@@ -367,6 +409,42 @@ static void text_files() {
     CHECK(text_encode(L"hi", TextEncoding::Utf16Be, LineEnding::CrLf, nullptr, false) == std::string("\0h\0i", 4));
     // (the BOM flag is UTF-16's only)
     CHECK(text_encode(L"é", TextEncoding::Utf8Bom, LineEnding::CrLf, nullptr, false) == "\xEF\xBB\xBF\xC3\xA9");
+}
+
+// File > Reopen with encoding, and the guess that a file is ANSI for its bytes not being UTF-8
+static void text_reopen() {
+    TextFile f = text_decode("caf\xE9 \x80");
+    CHECK(f.enc == TextEncoding::Ansi && f.badUtf8);
+    CHECK(!text_decode("caf\xC3\xA9").badUtf8 && text_decode("caf\xE9").badUtf8);
+    // as UTF-8: the bad bytes become U+FFFD, and it is lossy (saving changes them)
+    f = text_decode_as("caf\xC3\xA9 \xFF", TextEncoding::Utf8);
+    CHECK(f.enc == TextEncoding::Utf8 && f.lossy && f.text == L"caf\u00E9 \uFFFD" && !f.binary && !f.badUtf8);
+    f = text_decode_as("caf\xC3\xA9", TextEncoding::Utf8);
+    CHECK(f.enc == TextEncoding::Utf8 && !f.lossy && f.text == L"caf\u00E9");
+    // a UTF-8 BOM: taken off for Utf8Bom (written back), a character for Utf8 (so saving gives it back)
+    f = text_decode_as("\xEF\xBB\xBFh\xC3\xA9", TextEncoding::Utf8Bom);
+    CHECK(f.enc == TextEncoding::Utf8Bom && f.text == L"h\u00E9" && !f.lossy);
+    f = text_decode_as("\xEF\xBB\xBFh", TextEncoding::Utf8);
+    CHECK(f.text == L"\uFEFFh" && text_encode(f.text, f.enc, f.eol) == "\xEF\xBB\xBFh");
+    // UTF-16 as chosen: its BOM taken off and kept as `bom`; without one, saved without
+    f = text_decode_as(std::string("\xFF\xFEh\0i\0", 6), TextEncoding::Utf16Le);
+    CHECK(f.enc == TextEncoding::Utf16Le && f.text == L"hi" && f.bom && !f.lossy);
+    std::string bare("h\0i\0", 4);
+    f = text_decode_as(bare, TextEncoding::Utf16Be);
+    CHECK(f.enc == TextEncoding::Utf16Be && f.text == L"\u6800\u6900" && !f.bom);
+    f = text_decode_as(bare, TextEncoding::Utf16Le);
+    CHECK(f.text == L"hi" && !f.bom && text_encode(f.text, f.enc, f.eol, nullptr, f.bom) == bare);
+    f = text_decode_as(std::string("h\0i", 3), TextEncoding::Utf16Le);
+    CHECK(f.lossy);                         // (an odd byte at the end)
+    // ANSI as chosen: the bytes come back the same
+    std::string ansi = "caf\xE9 na \xE8" "e\r\n";
+    f = text_decode_as(ansi, TextEncoding::Ansi);
+    CHECK(f.enc == TextEncoding::Ansi && !f.lossy && text_encode(f.text, f.enc, f.eol) == ansi);
+    // the line endings and the binary check as for any file
+    f = text_decode_as("a\nb\r\nc", TextEncoding::Utf8);
+    CHECK(f.eol == LineEnding::CrLf && f.mixedEol && f.text == L"a\rb\rc");
+    f = text_decode_as(std::string("a\0b", 3), TextEncoding::Utf8);
+    CHECK(f.binary);
 }
 
 static void note_sessions() {
@@ -1755,6 +1833,253 @@ static void text_operations() {
     CHECK(!base64_decode(L"AA==", t) && !url_decode(L"a%00b", t));   // (a NUL isn't text)
 }
 
+// BEGIN image fuzz
+// hand-built samples of each picture format, each decoder path on its own (2x2 or 3x3), and
+// the damage they must survive: every prefix, bytes changed, headers claiming far more
+// picture than their bodies hold
+namespace {
+using ImgB = std::vector<uint8_t>;
+struct ImgSample { const wchar_t* ext; ImgB bytes; };
+enum ImgWhich {
+    kTgaRaw, kTgaRle, kTgaGrey, kTgaMap, kTgaOpaque, kTgaAlpha,
+    kHdrTop, kHdrFlip, kHdrRle, kHdrOld,
+    kPsdRaw, kPsdPack, kPsdIndexed, kPsdCmyk, kPsdGrey16, kPsbPack, kPsdFloat, kPsdBitmap, kPsdExtra,
+    kQoi, kPcxRle, kPcxMono, kApng, kSvg, kImgCount
+};
+
+void img_u8s(ImgB& v, std::initializer_list<unsigned> xs) { for (unsigned x : xs) v.push_back((uint8_t)x); }
+void img_le16(ImgB& v, unsigned x) { img_u8s(v, { x, x >> 8 }); }
+void img_be16(ImgB& v, unsigned x) { img_u8s(v, { x >> 8, x }); }
+void img_be32(ImgB& v, uint32_t x) { img_u8s(v, { x >> 24, x >> 16, x >> 8, x }); }
+void img_text(ImgB& v, const std::string& s) { v.insert(v.end(), s.begin(), s.end()); }
+ImgB img_cat(ImgB a, const ImgB& b) { a.insert(a.end(), b.begin(), b.end()); return a; }
+
+// a TGA: its 18-byte header, then the colour map (if any) and the pixels
+ImgB img_tga(unsigned type, unsigned cmapType, unsigned cmapBits, unsigned cmapLen, unsigned bpp, unsigned w, unsigned h,
+             unsigned desc, const ImgB& body) {
+    ImgB v;
+    img_u8s(v, { 0, cmapType, type });
+    img_le16(v, 0); img_le16(v, cmapLen); img_u8s(v, { cmapBits });
+    img_le16(v, 0); img_le16(v, 0); img_le16(v, w); img_le16(v, h);
+    img_u8s(v, { bpp, desc });
+    return img_cat(v, body);
+}
+
+// a Radiance HDR: its header, the resolution line `res`, then the scanlines
+ImgB img_hdr(const std::string& res, const ImgB& body) {
+    ImgB v;
+    img_text(v, "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n" + res + "\n");
+    return img_cat(v, body);
+}
+
+// a PSD or PSB: the header, the colour mode data, no resources or layers, then the image
+ImgB img_psd(unsigned version, unsigned channels, unsigned w, unsigned h, unsigned depth, unsigned mode,
+             const ImgB& palette, unsigned compression, const ImgB& image) {
+    ImgB v;
+    img_text(v, "8BPS");
+    img_be16(v, version);
+    v.insert(v.end(), 6, 0);
+    img_be16(v, channels); img_be32(v, h); img_be32(v, w); img_be16(v, depth); img_be16(v, mode);
+    img_be32(v, (uint32_t)palette.size());
+    v.insert(v.end(), palette.begin(), palette.end());
+    img_be32(v, 0);                                  // image resources
+    img_be32(v, 0);
+    if (version == 2) img_be32(v, 0);                // layers and mask: 8 bytes in a PSB
+    img_be16(v, compression);
+    return img_cat(v, image);
+}
+
+// a QOI of 4 channels: the ops, then the end marker
+ImgB img_qoi(uint32_t w, uint32_t h, const ImgB& ops) {
+    ImgB v;
+    img_text(v, "qoif");
+    img_be32(v, w); img_be32(v, h); img_u8s(v, { 4, 0 });
+    v = img_cat(v, ops);
+    img_u8s(v, { 0, 0, 0, 0, 0, 0, 0, 1 });
+    return v;
+}
+
+// a PCX: its 128-byte header, then the data (and any palette after it)
+ImgB img_pcx(unsigned w, unsigned h, unsigned bits, unsigned planes, unsigned bpl, bool rle, const ImgB& body) {
+    ImgB v(128, 0);
+    v[0] = 10; v[1] = 5; v[2] = rle ? 1 : 0; v[3] = (uint8_t)bits;
+    v[8] = (uint8_t)(w - 1); v[9] = (uint8_t)((w - 1) >> 8);
+    v[10] = (uint8_t)(h - 1); v[11] = (uint8_t)((h - 1) >> 8);
+    v[65] = (uint8_t)planes; v[66] = (uint8_t)bpl; v[67] = (uint8_t)(bpl >> 8);
+    return img_cat(v, body);
+}
+
+// an APNG of two frames (CRCs are not checked, so none are written)
+ImgB img_apng(uint32_t cw, uint32_t ch) {
+    ImgB v = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    auto chunk = [&](const char* type, const ImgB& data) {
+        img_be32(v, (uint32_t)data.size());
+        img_text(v, type);
+        v = img_cat(v, data);
+        img_be32(v, 0);
+    };
+    ImgB ihdr;
+    img_be32(ihdr, cw); img_be32(ihdr, ch); img_u8s(ihdr, { 8, 6, 0, 0, 0 });
+    chunk("IHDR", ihdr);
+    ImgB actl;
+    img_be32(actl, 2); img_be32(actl, 0);
+    chunk("acTL", actl);
+    auto fctl = [](uint32_t seq, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+        ImgB d;
+        img_be32(d, seq); img_be32(d, w); img_be32(d, h); img_be32(d, x); img_be32(d, y);
+        img_be16(d, 1); img_be16(d, 10); img_u8s(d, { 0, 0 });          // 1/10 s, kept, drawn over
+        return d;
+    };
+    chunk("fcTL", fctl(0, 2, 2, 0, 0));
+    chunk("IDAT", { 1, 2, 3, 4, 5 });
+    chunk("fcTL", fctl(1, 2, 1, 0, 1));
+    ImgB fd;
+    img_be32(fd, 2); img_u8s(fd, { 9, 8, 7 });
+    chunk("fdAT", fd);
+    chunk("IEND", {});
+    return v;
+}
+
+std::vector<ImgSample> img_samples() {
+    ImgB pal(768), pcxPal{ 0x0C };
+    for (unsigned i = 0; i < 256; ++i) {
+        pal[i] = (uint8_t)i; pal[256 + i] = (uint8_t)(255 - i); pal[512 + i] = (uint8_t)(3 * i);
+        img_u8s(pcxPal, { i, 255 - i, i / 2 });
+    }
+    std::string svg = "<svg width='2' height='3' viewBox='0 0 4 6'/>";
+    std::vector<ImgSample> s = {
+        { L".tga", img_tga(2, 0, 0, 0, 24, 3, 2, 0, { 30, 20, 10, 60, 50, 40, 90, 80, 70, 3, 2, 1, 6, 5, 4, 9, 8, 7 }) },
+        { L".tga", img_tga(10, 0, 0, 0, 32, 3, 2, 0x08, { 0x82, 0, 0, 0xFF, 0x80, 0x02, 0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0, 0x70, 0x80, 0x90, 0x40 }) },
+        { L".tga", img_tga(3, 0, 0, 0, 8, 2, 2, 0x30, { 0x11, 0x22, 0x33, 0x44 }) },
+        { L".tga", img_tga(1, 1, 24, 2, 8, 2, 2, 0x20, { 0, 0, 255, 0, 255, 0, 0, 1, 1, 0 }) },
+        { L".tga", img_tga(2, 0, 0, 0, 32, 2, 2, 0x20, { 1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9, 0, 10, 11, 12, 0 }) },
+        { L".tga", img_tga(2, 0, 0, 0, 32, 2, 2, 0x20, { 1, 2, 3, 0, 4, 5, 6, 0x40, 7, 8, 9, 0, 10, 11, 12, 0 }) },
+        { L".hdr", img_hdr("-Y 2 +X 3", { 200, 100, 50, 137, 10, 20, 30, 128, 0, 0, 0, 0, 255, 255, 255, 136, 1, 2, 3, 120, 100, 0, 100, 130 }) },
+        { L".hdr", img_hdr("+Y 2 -X 3", { 16, 32, 48, 128, 64, 64, 64, 127, 250, 0, 0, 128, 255, 255, 255, 128, 1, 2, 3, 120, 100, 0, 100, 126 }) },
+        { L".hdr", img_hdr("-Y 2 +X 8", { 2, 2, 0, 8, 0x88, 200, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x84, 50, 0x04, 9, 8, 7, 6, 0x88, 136,
+                                          2, 2, 0, 8, 0x08, 10, 11, 12, 13, 14, 15, 16, 17, 0x88, 0, 0x88, 255, 0x88, 128 }) },
+        { L".hdr", img_hdr("-Y 2 +X 4", { 30, 60, 90, 129, 1, 1, 1, 3, 5, 5, 5, 130, 1, 1, 1, 2, 7, 8, 9, 128 }) },
+        { L".psd", img_psd(1, 3, 3, 2, 8, 3, {}, 0, { 1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25 }) },
+        { L".psd", img_psd(1, 3, 4, 2, 8, 3, {}, 1, { 0, 2, 0, 5, 0, 4, 0, 2, 0, 5, 0, 5,
+                                                   0xFD, 9, 3, 1, 2, 3, 4, 0xFE, 7, 0, 8, 0xFD, 0, 3, 0x32, 0x33, 0x34, 0x35, 0xFF, 0x3C, 1, 0x3D, 0x3E }) },
+        { L".psd", img_psd(1, 1, 2, 2, 8, 2, pal, 0, { 0, 1, 200, 255 }) },
+        { L".psd", img_psd(1, 4, 2, 1, 8, 4, {}, 0, { 0, 128, 255, 10, 50, 0, 255, 200 }) },
+        { L".psd", img_psd(1, 1, 2, 2, 16, 1, {}, 0, { 0x12, 0x34, 0xFF, 0x00, 0x80, 0x01, 0x00, 0xFF }) },
+        { L".psb", img_psd(2, 3, 3, 1, 8, 3, {}, 1, { 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 2, 0xFE, 5, 2, 1, 2, 3, 0xFE, 9 }) },
+        { L".psd", img_psd(1, 3, 2, 1, 32, 3, {}, 0, { 0x3F, 0, 0, 0, 0x40, 0, 0, 0, 0x3E, 0x80, 0, 0, 0xBF, 0x80, 0, 0, 0, 0, 0, 0, 0x3A, 0x83, 0x12, 0x6F }) },
+        { L".psd", img_psd(1, 1, 3, 2, 1, 0, {}, 0, { 0xA0, 0x40 }) },
+        { L".psd", img_psd(1, 4, 2, 1, 8, 3, {}, 0, { 1, 2, 3, 4, 5, 6, 7, 8 }) },
+        { L".qoi", img_qoi(2, 2, { 0xFF, 10, 20, 30, 0x80, 0xFE, 40, 50, 60, 0xC1 }) },
+        { L".pcx", img_cat(img_pcx(2, 2, 8, 1, 2, true, { 0xC2, 5, 7, 9 }), pcxPal) },
+        { L".pcx", img_pcx(3, 2, 1, 1, 1, false, { 0xA0, 0x40 }) },
+        { L".png", img_apng(2, 2) },
+        { L".svg", ImgB(svg.begin(), svg.end()) },
+    };
+    return s;
+}
+
+// a decode of `d`: whatever it reports, a success has exactly w x h pixels, and nothing throws
+void img_decode_checked(const wchar_t* ext, const ImgB& d, RawImage& im) {
+    try {
+        if (wcscmp(ext, L".png") == 0) {
+            int cw = 0, ch = 0;
+            std::vector<ApngFrame> frames;
+            if (apng_split(d.data(), d.size(), cw, ch, frames)) {
+                CHECK(!frames.empty());
+                for (auto& f : frames) CHECK(f.w > 0 && f.h > 0 && !f.png.empty());
+            }
+        } else if (wcscmp(ext, L".svg") == 0) {
+            double w = 0, h = 0;
+            if (svg_size(std::string(d.begin(), d.end()), w, h)) CHECK(w > 0 && h > 0);
+        } else if (own_image_decode(ext, d.data(), d.size(), im)) {
+            CHECK(im.w > 0 && im.h > 0 && im.px.size() == (size_t)im.w * im.h);
+        }
+    } catch (...) {
+        check(false, "decoder threw", __FILE__, __LINE__);
+    }
+}
+
+// the pixels the samples decode to, as the whole-picture decoders gave them: the row-by-row
+// ones must match (TGA, HDR, PSD in particular)
+void image_exact() {
+    auto ss = img_samples();
+    auto want = [&](const char* what, ImgWhich k, int w, int h, std::vector<uint32_t> px) {
+        RawImage im;
+        bool good = own_image_decode(ss[k].ext, ss[k].bytes.data(), ss[k].bytes.size(), im) && im.w == w && im.h == h && im.px == px;
+        CHECK(good);
+        if (!good) std::printf("  (%s)\n", what);
+    };
+    want("TGA 24-bit bottom-up, right to left", kTgaRaw, 3, 2, { 0xFF010203, 0xFF040506, 0xFF070809, 0xFF0A141E, 0xFF28323C, 0xFF46505A });
+    want("TGA 32-bit RLE with alpha", kTgaRle, 3, 2, { 0xFF302010, 0x00000000, 0x4024201C, 0x80800000, 0x80800000, 0x80800000 });
+    want("TGA grey, top-down right to left", kTgaGrey, 2, 2, { 0xFF222222, 0xFF111111, 0xFF444444, 0xFF333333 });
+    want("TGA colour-mapped", kTgaMap, 2, 2, { 0xFFFF0000, 0xFF00FF00, 0xFF00FF00, 0xFFFF0000 });
+    want("TGA 32-bit, no alpha said or present", kTgaOpaque, 2, 2, { 0xFF030201, 0xFF060504, 0xFF090807, 0xFF0C0B0A });
+    want("TGA 32-bit, alpha present", kTgaAlpha, 2, 2, { 0x00000000, 0x40020101, 0x00000000, 0x00000000 });
+    want("HDR flat, top-down, bright (tone mapped)", kHdrTop, 3, 2, { 0xFFFFEDAE, 0xFF374E5F, 0xFF000000, 0xFFFFFFFF, 0xFF000000, 0xFFFF00FF });
+    want("HDR flat, bottom-up, right to left", kHdrFlip, 3, 2, { 0xFF580058, 0xFF000000, 0xFFFFFFFF, 0xFFFC0000, 0xFF636363, 0xFF476378 });
+    want("HDR new run-length, bright", kHdrRle, 8, 2, { 0xFFFF28FF, 0xFFFF39FF, 0xFFFF46FF, 0xFFFF51FF, 0xFFFF5B78, 0xFFFF6372, 0xFFFF6A6A, 0xFFFF7162,
+                                                         0xFF0B0054, 0xFF0D0054, 0xFF0D0054, 0xFF0E0054, 0xFF0F0054, 0xFF100054, 0xFF110054, 0xFF120054 });
+    want("HDR old flat run", kHdrOld, 4, 2, { 0xFF85B6DA, 0xFF85B6DA, 0xFF85B6DA, 0xFF85B6DA, 0xFF4F4F4F, 0xFF4F4F4F, 0xFF4F4F4F, 0xFF2E3135 });
+    want("PSD RGB raw", kPsdRaw, 3, 2, { 0xFF010A14, 0xFF020B15, 0xFF030C16, 0xFF040D17, 0xFF050E18, 0xFF060F19 });
+    want("PSD RGB PackBits", kPsdPack, 4, 2, { 0xFF090732, 0xFF090733, 0xFF090734, 0xFF090835, 0xFF01003C, 0xFF02003C, 0xFF03003D, 0xFF04003E });
+    want("PSD indexed", kPsdIndexed, 2, 2, { 0xFF00FF00, 0xFF01FE03, 0xFFC83758, 0xFFFF00FD });
+    want("PSD CMYK", kPsdCmyk, 2, 1, { 0xFF00FF32, 0xFF640700 });
+    want("PSD grey 16-bit", kPsdGrey16, 2, 2, { 0xFF121212, 0xFFFFFFFF, 0xFF808080, 0xFF000000 });
+    want("PSB RGB PackBits, 4-byte lengths", kPsbPack, 3, 1, { 0xFF050109, 0xFF050209, 0xFF050309 });
+    want("PSD RGB 32-bit float", kPsdFloat, 2, 1, { 0xFFBC8900, 0xFFFF0003 });
+    want("PSD bitmap", kPsdBitmap, 3, 2, { 0xFF000000, 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF });
+    want("PSD RGBA: the alpha plane unused", kPsdExtra, 2, 1, { 0xFF010305, 0xFF020406 });
+    want("QOI RGBA with a run", kQoi, 2, 2, { 0x80050A0F, 0x8014191E, 0x8014191E, 0x8014191E });
+    want("PCX 256 colours, RLE", kPcxRle, 2, 2, { 0xFF05FA02, 0xFF05FA02, 0xFF07F803, 0xFF09F604 });
+    want("PCX 1-bit", kPcxMono, 3, 2, { 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF, 0xFF000000, 0xFFFFFFFF, 0xFF000000 });
+}
+
+// the damage: every prefix of each sample, then bytes changed, cut or appended at random
+void image_fuzz(uint64_t& seed) {
+    auto rnd = [&]() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    std::vector<ImgSample> ss = img_samples();
+    CHECK(ss.size() == (size_t)kImgCount);
+    RawImage im;
+    for (auto& s : ss) {
+        for (size_t k = 0; k < s.bytes.size(); ++k) img_decode_checked(s.ext, ImgB(s.bytes.begin(), s.bytes.begin() + k), im);
+        for (int r = 0; r < 300; ++r) {
+            ImgB d = s.bytes;
+            for (int m = 1 + (int)(rnd() % 3); m > 0; --m) d[rnd() % d.size()] = (uint8_t)rnd();
+            if (rnd() % 4 == 0) d.resize(rnd() % (d.size() + 1));
+            if (rnd() % 4 == 0) d.push_back((uint8_t)rnd());
+            img_decode_checked(s.ext, d, im);
+        }
+    }
+    // headers claiming far more picture than their (tiny) bodies can give: refused
+    const std::pair<uint32_t, uint32_t> claims[] = { { 65535, 65535 }, { 8000, 8000 }, { 16384, 2 }, { 4096, 4096 }, { 1, 100000 } };
+    for (auto [w, h] : claims) {
+        const ImgB body(8, 0x55);
+        const std::string res = "-Y " + std::to_string(h) + " +X " + std::to_string(w);
+        const ImgB files[] = { img_tga(2, 0, 0, 0, 24, w, h, 0, body), img_qoi(w, h, body), img_hdr(res, body),
+                               img_psd(1, 3, w, h, 8, 3, {}, 0, body), img_pcx(w, h, 8, 1, w, false, body) };
+        const wchar_t* exts[] = { L".tga", L".qoi", L".hdr", L".psd", L".pcx" };
+        for (int k = 0; k < 5; ++k) CHECK(!own_image_decode(exts[k], files[k].data(), files[k].size(), im));
+    }
+    // the animation canvas under random frames: every disposal, frames partly off the canvas
+    std::vector<uint32_t> pix(256);
+    for (int run = 0; run < 20; ++run) {
+        AnimCanvas cv(5, 4);
+        for (int k = 0; k < 30; ++k) {
+            AnimFrame f;
+            f.x = (int)(rnd() % 9) - 2;
+            f.y = (int)(rnd() % 7) - 2;
+            f.w = (int)(rnd() % 6);
+            f.h = (int)(rnd() % 6);
+            f.dispose = (AnimFrame::Dispose)(rnd() % 3);
+            f.over = (rnd() & 1) != 0;
+            for (auto& p : pix) p = (uint32_t)rnd();
+            f.px = pix.data();
+            CHECK(cv.add(f).size() == 20);
+        }
+    }
+}
+} // namespace
+
 // damaged and hostile input: the decoders and parsers neither crash nor take quadratic time
 // (--fuzz N [seed]: N rounds alone, the longer run ctest makes as well)
 static void fuzz(int rounds = 4000, uint64_t seed = 0x9E3779B97F4A7C15ull) {
@@ -1796,6 +2121,8 @@ static void fuzz(int rounds = 4000, uint64_t seed = 0x9E3779B97F4A7C15ull) {
         subtitles_parse(ws);
         playlist_parse_any(ws, L"C:\\x\\", (PlaylistKind)(1 + it % 4));
     }
+    image_exact();
+    image_fuzz(seed);
     // texts that took quadratic time: each well under a second
     auto quick = [](const char* what, auto f) {
         auto t0 = std::chrono::steady_clock::now();
@@ -1815,6 +2142,184 @@ static void fuzz(int rounds = 4000, uint64_t seed = 0x9E3779B97F4A7C15ull) {
     quick("json [", [&] { std::wstring o; format_json(std::wstring(big, L'['), false, o, nullptr); });
 }
 
+// a file's remembered values: the newest kept, a path's entry replaced, round trip, forgotten
+static void file_memo() {
+    std::vector<FileMemo> v;
+    memo_put(v, { L"C:\\a.mp3", 100, 5, -42, 1 }, 2);
+    memo_put(v, { L"C:\\b.mp3", 200, 6, 7, 2 }, 2);
+    memo_put(v, { L"C:\\c.mp3", 300, 7, 8, 3 }, 2);             // past the cap: a.mp3, the oldest, goes
+    CHECK(v.size() == 2 && !memo_known(v, L"C:\\a.mp3") && memo_known(v, L"c:\\C.MP3"));
+    memo_put(v, { L"C:\\B.mp3", 201, 9, 99, 4 }, 2);            // the same path again: replaces, not adds
+    CHECK(v.size() == 2 && memo_find(v, L"C:\\b.mp3", 201, 9) && !memo_find(v, L"C:\\b.mp3", 200, 6));
+    CHECK(!memo_find(v, L"C:\\c.mp3", 300, 8));                 // (same size, another write: not this file)
+    std::wstring text = memo_serialize(v, L"resume");
+    std::vector<FileMemo> back = memo_parse(text, L"resume");
+    CHECK(back.size() == 2 && back[0].path == L"C:\\c.mp3" && back[0].size == 300 && back[0].written == 7 &&
+          back[0].value == 8 && back[0].saved == 3);
+    CHECK(back.size() == 2 && back[1].path == L"C:\\B.mp3" && back[1].value == 99 && back[1].saved == 4);
+    CHECK(memo_parse(text, L"loudness").empty());
+    std::vector<FileMemo> odd{ { L"D:\\x y, z.mp3", 5, 6, -1234, 7 } };         // blanks, a comma, a negative value
+    std::vector<FileMemo> r = memo_parse(memo_serialize(odd, L"loudness"), L"loudness");
+    CHECK(r.size() == 1 && r[0].path == L"D:\\x y, z.mp3" && r[0].value == -1234 && r[0].saved == 7);
+    CHECK(memo_forget(back, L"c:\\C.mp3") && back.size() == 1 && !memo_forget(back, L"c:\\C.mp3"));
+}
+
+// a long item: from 10 minutes, kept 30 s in and not near its end (the last 2 % or 60 s,
+// the larger), started 5 s before the place
+static void resume_rules() {
+    const long long S = 10000000, M = 60 * S;
+    CHECK(!resume_eligible(10 * M - S) && resume_eligible(10 * M));
+    CHECK(!resume_keep(20 * S, 3600 * S) && resume_keep(31 * S, 3600 * S));
+    CHECK(!resume_keep(31 * S, 5 * M));
+    CHECK(resume_near_end(3600 * S - 60 * S, 3600 * S) && !resume_near_end(3600 * S - 80 * S, 3600 * S));
+    CHECK(resume_near_end(10 * M - 10 * S, 10 * M) && !resume_near_end(10 * M - 61 * S, 10 * M));
+    CHECK(!resume_keep(3600 * S - 30 * S, 3600 * S));
+    CHECK(!resume_near_end(5 * S, 0));                          // (not known: not near)
+    CHECK(resume_start(100 * S) == 95 * S && resume_start(5 * S) == 0 && resume_start(3 * S) == 0);
+}
+
+static bool near_value(double a, double b) { return std::fabs(a - b) < 1e-9; }
+
+static std::string le32_bytes(size_t v) {
+    std::string s;
+    for (int k = 0; k < 4; ++k) s += (char)((v >> (8 * k)) & 0xFF);
+    return s;
+}
+
+// an ID3v2.3 tag of one TXXX frame (Latin-1)
+static std::string id3_txxx_tag(const std::string& name, const std::string& value) {
+    std::string body = std::string(1, '\0') + name + std::string(1, '\0') + value;
+    std::string frame = "TXXX";
+    frame += (char)((body.size() >> 24) & 0xFF);
+    frame += (char)((body.size() >> 16) & 0xFF);
+    frame += (char)((body.size() >> 8) & 0xFF);
+    frame += (char)(body.size() & 0xFF);
+    frame += std::string(2, '\0') + body;
+    const size_t n = frame.size();
+    std::string tag = "ID3";
+    tag += '\x03';
+    tag += std::string(2, '\0');
+    tag += (char)((n >> 21) & 0x7F);
+    tag += (char)((n >> 14) & 0x7F);
+    tag += (char)((n >> 7) & 0x7F);
+    tag += (char)(n & 0x7F);
+    return tag + frame;
+}
+
+// an ID3v2.4 tag of one TXXX frame with these format flags (sizes synchsafe; 0x01: a data
+// length indicator in front of the body)
+static std::string id3v24_txxx_tag(const std::string& name, const std::string& value, uint8_t flags) {
+    auto synchsafe = [](size_t n) {
+        std::string s;
+        s += (char)((n >> 21) & 0x7F);
+        s += (char)((n >> 14) & 0x7F);
+        s += (char)((n >> 7) & 0x7F);
+        s += (char)(n & 0x7F);
+        return s;
+    };
+    std::string body = std::string(1, '\0') + name + std::string(1, '\0') + value;
+    if (flags & 0x01) body = synchsafe(body.size()) + body;
+    std::string frame = "TXXX" + synchsafe(body.size()) + std::string(1, '\0') + std::string(1, (char)flags) + body;
+    return std::string("ID3\x04\x00\x00", 6) + synchsafe(frame.size()) + frame;   // (the NULs kept)
+}
+
+// a Vorbis comment block: vendor, then the entries
+static std::string vorbis_block(const std::vector<std::pair<std::string, std::string>>& comments) {
+    std::string b = le32_bytes(4) + "test" + le32_bytes(comments.size());
+    for (auto& [k, v] : comments) {
+        std::string e = k + "=" + v;
+        b += le32_bytes(e.size()) + e;
+    }
+    return b;
+}
+
+// an Ogg page holding these packets (lacing: 255s, then the rest)
+static std::string ogg_page(const std::vector<std::string>& packets) {
+    std::string segs, data;
+    for (auto& p : packets) {
+        size_t r = p.size();
+        while (r >= 255) { segs += (char)255; r -= 255; }
+        segs += (char)r;
+        data += p;
+    }
+    std::string h = "OggS";
+    h.append(22, '\0');
+    h += (char)segs.size();
+    return h + segs + data;
+}
+
+// the gains in a file's tags turn into the loudness they stand for (ReplayGain: -18 LUFS less
+// the gain; R128: -23 LUFS less the Q7.8 gain), read from ID3v2, FLAC and Ogg comments
+static void tag_gains() {
+    double db = 0;
+    CHECK(parse_gain_db(L"-6.54 dB", db) && near_value(db, -6.54));
+    CHECK(parse_gain_db(L" +1.5 ", db) && near_value(db, 1.5));
+    CHECK(parse_gain_db(L"3 dB", db) && near_value(db, 3));
+    CHECK(!parse_gain_db(L"abc", db) && !parse_gain_db(L"1e3", db) && !parse_gain_db(L"dB", db));
+    CHECK(near_value(lufs_from_replaygain(-6), -12) && near_value(lufs_from_r128(-256), -22));
+    double lufs = 0;
+    std::string id3 = id3_txxx_tag("REPLAYGAIN_TRACK_GAIN", "-6.00 dB");
+    CHECK(tags_loudness((const uint8_t*)id3.data(), id3.size(), lufs) && near_value(lufs, -12));
+    std::string r128 = id3_txxx_tag("R128_TRACK_GAIN", "-256");
+    CHECK(tags_loudness((const uint8_t*)r128.data(), r128.size(), lufs) && near_value(lufs, -22));
+    std::string other = id3_txxx_tag("TITLE", "-6.00 dB");
+    CHECK(!tags_loudness((const uint8_t*)other.data(), other.size(), lufs));
+    // ID3v2.4 frame flags: a data length indicator and unsynchronisation are read through; a
+    // compressed or encrypted frame can't be, so it's left out
+    std::string v24 = id3v24_txxx_tag("REPLAYGAIN_TRACK_GAIN", "-6.00 dB", 0x01);
+    CHECK(tags_loudness((const uint8_t*)v24.data(), v24.size(), lufs) && near_value(lufs, -12));
+    std::string v24u = id3v24_txxx_tag("REPLAYGAIN_TRACK_GAIN", "-6.00 dB", 0x02);
+    CHECK(tags_loudness((const uint8_t*)v24u.data(), v24u.size(), lufs) && near_value(lufs, -12));
+    std::string v24z = id3v24_txxx_tag("REPLAYGAIN_TRACK_GAIN", "-6.00 dB", 0x08);
+    CHECK(!tags_loudness((const uint8_t*)v24z.data(), v24z.size(), lufs));
+    std::string v24e = id3v24_txxx_tag("REPLAYGAIN_TRACK_GAIN", "-6.00 dB", 0x04);
+    CHECK(!tags_loudness((const uint8_t*)v24e.data(), v24e.size(), lufs));
+    // FLAC: a block before the comments (skipped), the comments last
+    std::string block = vorbis_block({ { "artist", "x" }, { "replaygain_track_gain", "-2.5 dB" } });
+    std::string flac = "fLaC";
+    flac += (char)0x00;                                     // STREAMINFO, not the last
+    flac += std::string("\0\0\x22", 3) + std::string(34, '\0');
+    flac += (char)(0x80 | 4);                               // VORBIS_COMMENT, the last
+    flac += (char)((block.size() >> 16) & 0xFF);
+    flac += (char)((block.size() >> 8) & 0xFF);
+    flac += (char)(block.size() & 0xFF);
+    flac += block;
+    CHECK(tags_loudness((const uint8_t*)flac.data(), flac.size(), lufs) && near_value(lufs, -15.5));
+    // Opus: the OpusHead packet, then the OpusTags one (R128, Q7.8)
+    std::string tags = "OpusTags" + vorbis_block({ { "R128_TRACK_GAIN", "512" } });
+    std::string ogg = ogg_page({ std::string("OpusHead") + std::string(11, '\0'), tags });
+    CHECK(tags_loudness((const uint8_t*)ogg.data(), ogg.size(), lufs) && near_value(lufs, -25));
+    CHECK(!tags_loudness((const uint8_t*)nullptr, 0, lufs));
+}
+
+// the pool: the queued jobs dropped at a shutdown, the running one told so; a submit after a
+// shutdown runs again
+static void work_pool() {
+    WorkPool pool(1);
+    std::atomic<bool> started{ false }, release{ false }, sawCancel{ false }, first{ false };
+    std::atomic<int> ran{ 0 };
+    pool.submit([&](const std::atomic<bool>& c) {
+        started = true;
+        while (!release) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        sawCancel = c.load();
+        ++ran;
+        first = true;
+    });
+    for (int i = 0; i < 5; ++i) pool.submit([&](const std::atomic<bool>&) { ++ran; });
+    for (int i = 0; i < 2000 && !started; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(started);
+    pool.shutdown(0);                                       // (the running one isn't waited for)
+    release = true;
+    for (int i = 0; i < 2000 && !first; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(first && sawCancel);
+    CHECK(ran == 1);
+    std::atomic<bool> again{ false };
+    pool.submit([&](const std::atomic<bool>& c) { again = !c; });
+    for (int i = 0; i < 2000 && !again; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(again);
+    pool.shutdown(2000);
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc >= 3 && wcscmp(argv[1], L"--fuzz") == 0) {
         fuzz(_wtoi(argv[2]), argc >= 4 ? _wcstoui64(argv[3], nullptr, 0) : 0x2545F4914F6CDD1Dull);
@@ -1826,6 +2331,7 @@ int wmain(int argc, wchar_t** argv) {
     menu_rules();
     menu_layout();
     text_files();
+    text_reopen();
     note_sessions();
     text_file_saves();
     open_order();
@@ -1838,6 +2344,10 @@ int wmain(int argc, wchar_t** argv) {
     queue_shuffle();
     player_sessions();
     playlists();
+    file_memo();
+    resume_rules();
+    tag_gains();
+    work_pool();
     shapes();
     picture_resize();
     media_text();
@@ -1852,6 +2362,7 @@ int wmain(int argc, wchar_t** argv) {
     image_formats();
     ini_round_trip();
     ini_values();
+    scaling();
     ini_set_erase();
     ini_keys();
     ini_decoding();

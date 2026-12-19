@@ -19,7 +19,7 @@ struct MediaInfo {
     std::wstring coverFrom;                 // the picture's path (the file itself: its own art)
 };
 
-// Reads `path`'s info on the module's thread; posts `msg` to `notify` with
+// Reads `path`'s info on the player's pool; posts `msg` to `notify` with
 // lParam = MediaInfoNote* (the receiver deletes it). Only the newest request is read: one
 // still waiting is replaced.
 struct MediaInfoNote {
@@ -27,3 +27,6 @@ struct MediaInfoNote {
     MediaInfo info;
 };
 void media_info_request(HWND notify, UINT msg, unsigned id, const std::wstring& path, int maxCoverPx);
+
+// the track loudness (LUFS) the file's ReplayGain or R128 tag gives (its head is read); false: none
+bool media_loudness_tag(const std::wstring& path, double& lufs);

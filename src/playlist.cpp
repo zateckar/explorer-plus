@@ -761,3 +761,91 @@ PlayerSession player_session_parse(const std::wstring& text) {
     s.active = s.queues.empty() ? 0 : std::clamp(active, 0, (int)s.queues.size() - 1);
     return s;
 }
+
+// ------------------------------------------------------------------
+// values remembered per file
+// ------------------------------------------------------------------
+static bool same_path(const std::wstring& a, const std::wstring& b) { return lstrcmpiW(a.c_str(), b.c_str()) == 0; }
+
+std::wstring memo_serialize(const std::vector<FileMemo>& v, const wchar_t* section) {
+    KeyValues kv;
+    kv.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        const FileMemo& m = v[i];      // (no path holds a tab: Windows forbids it)
+        kv.push_back({ std::to_wstring(i + 1), std::to_wstring(m.saved) + L'\t' + std::to_wstring(m.value) + L'\t' +
+                       std::to_wstring(m.size) + L'\t' + std::to_wstring(m.written) + L'\t' + m.path });
+    }
+    IniDoc d;
+    d.replace(section, kv);
+    return ini_serialize(d);
+}
+
+std::vector<FileMemo> memo_parse(const std::wstring& text, const wchar_t* section) {
+    std::vector<FileMemo> out;
+    IniDoc d = ini_parse(text);
+    for (auto& [key, value] : d.entries(section)) {
+        if (key.empty() || !iswdigit(key[0])) continue;
+        std::wstring f[4];                  // saved, value, size, written; then the path
+        size_t at = 0;
+        bool ok = true;
+        for (int k = 0; k < 4 && ok; ++k) {
+            size_t t = value.find(L'\t', at);
+            if (t == std::wstring::npos) ok = false;
+            else { f[k] = value.substr(at, t - at); at = t + 1; }
+        }
+        if (!ok || at >= value.size()) continue;
+        FileMemo m;
+        m.path = value.substr(at);
+        m.saved = wcstoll(f[0].c_str(), nullptr, 10);
+        m.value = wcstoll(f[1].c_str(), nullptr, 10);
+        m.size = wcstoull(f[2].c_str(), nullptr, 10);
+        m.written = wcstoll(f[3].c_str(), nullptr, 10);
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+void memo_put(std::vector<FileMemo>& v, FileMemo e, size_t cap) {
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const FileMemo& m) { return same_path(m.path, e.path); }), v.end());
+    v.push_back(std::move(e));
+    while (v.size() > cap) {
+        auto old = std::min_element(v.begin(), v.end(), [](const FileMemo& a, const FileMemo& b) { return a.saved < b.saved; });
+        v.erase(old);
+    }
+}
+
+bool memo_known(const std::vector<FileMemo>& v, const std::wstring& path) {
+    return std::any_of(v.begin(), v.end(), [&](const FileMemo& m) { return same_path(m.path, path); });
+}
+
+const FileMemo* memo_find(const std::vector<FileMemo>& v, const std::wstring& path, unsigned long long size, long long written) {
+    for (const FileMemo& m : v)
+        if (m.size == size && m.written == written && same_path(m.path, path)) return &m;
+    return nullptr;
+}
+
+bool memo_forget(std::vector<FileMemo>& v, const std::wstring& path) {
+    size_t n = v.size();
+    v.erase(std::remove_if(v.begin(), v.end(), [&](const FileMemo& m) { return same_path(m.path, path); }), v.end());
+    return v.size() != n;
+}
+
+// ------------------------------------------------------------------
+// resume
+// ------------------------------------------------------------------
+static const long long kSecond = 10000000;
+
+bool resume_eligible(long long duration) { return duration >= kResumeMinDur; }
+
+bool resume_near_end(long long pos, long long dur) {
+    if (dur <= 0) return false;
+    // (the larger of 2 % and 60 s: a 10-minute item's last 60 s, a film's last couple of minutes)
+    long long margin = std::max(dur / 50, 60 * kSecond);
+    return dur - pos <= margin;
+}
+
+bool resume_keep(long long pos, long long dur) {
+    return resume_eligible(dur) && pos >= 30 * kSecond && !resume_near_end(pos, dur);
+}
+
+long long resume_start(long long pos) { return pos > 5 * kSecond ? pos - 5 * kSecond : 0; }

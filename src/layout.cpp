@@ -7,6 +7,7 @@
 #include "chrome.h"
 #include "cmdbar.h"
 #include "statusbar.h"
+#include "scale.h"
 #include <algorithm>
 using std::max;
 using std::min;
@@ -81,13 +82,13 @@ void layout_splitter_drag(HWND hwnd, POINT pt, DragKind kind) {
     if (kind == DragKind::Left) {
         // (1200 at most: the width a start accepts)
         int nx = max((int)S(120), min({ x, (int)rc.right - S(260), (int)S(1200) }));
-        g_splitterX = MulDiv(nx, 96, theme_dpi());
+        g_splitterX = scale_unscaled(nx, theme_dpi());          // (shows nx itself where any value can)
     } else if (kind == DragKind::Right) {
         int nw = max((int)S(140), min((int)(rc.right - x), (int)S(480)));
-        g_splitterRight = MulDiv(nw, 96, theme_dpi());
+        g_splitterRight = scale_unscaled(nw, theme_dpi());
     } else if (kind == DragKind::Middle) {
         int listW = s_list.right - s_list.left - splitter_w();
-        if (listW > 0) g_dualSplit = max(1500, min(8500, (int)MulDiv(x - s_list.left, 10000, listW)));
+        if (listW > 0) g_dualSplit = max(1500, min(8500, split_of(x - s_list.left, listW)));
     }
     layout_resize(hwnd, rc.right, rc.bottom);
     // only the panes' row moved: its gaps repaint (the rows above don't change)
@@ -171,7 +172,7 @@ void layout_resize(HWND main, int w, int h) {
         s_lists[1] = s_captions[0] = s_captions[1] = RECT{};
     } else {
         int listW = s_list.right - s_list.left - sw;
-        int leftW = MulDiv(listW, g_dualSplit, 10000);
+        int leftW = split_x(g_dualSplit, listW);
         int capH = min(pane_caption_h(), (bottom - top) / 3);
         s_captions[0] = { s_list.left, top, s_list.left + leftW, top + capH };
         s_captions[1] = { s_captions[0].right + sw, top, s_list.right, top + capH };

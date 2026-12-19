@@ -20,11 +20,16 @@ struct TextFile {
                                     // end of UTF-16, bytes the ANSI code page has no character for)
     bool mixedEol = false;          // more than one kind of line ending (saving makes them all `eol`)
     bool bom = true;                // UTF-16 with its BOM (false: found by its zero bytes, saved without)
+    bool badUtf8 = false;           // ANSI only because the bytes aren't valid UTF-8 (a guess: said in the status bar)
 };
 // the bytes of a file: the BOM, else UTF-16 by its zero bytes, else UTF-8 where it is valid,
 // else the ANSI code page (a UTF-8 BOM before bytes that aren't UTF-8: ANSI, the BOM included,
 // so that saving gives back the same bytes)
 TextFile text_decode(const std::string& bytes);
+// the bytes read in `enc` as the user chose it (File > Reopen with encoding). Bytes it can't
+// read become U+FFFD and `lossy` (saving changes them). A BOM of `enc` is taken off (UTF-16's
+// is kept as `bom`); a UTF-8 BOM is kept as a character for Utf8, so that saving gives it back.
+TextFile text_decode_as(const std::string& bytes, TextEncoding enc);
 // the text (any of CR, LF, CRLF ending its lines) as a file's bytes; `lossy`: the encoding
 // (ANSI) can't hold some of its characters. Empty for a non-empty text: the conversion failed.
 // `bom` false: UTF-16 without one (as such a file was read).
@@ -56,6 +61,7 @@ struct NoteTabState {
     int zoom = 100;                 // percent (each tab its own; a session from before: the window's)
     // its file as read (TextFile's): saving still asks, and still writes no BOM, after a restart
     bool lossy = false, mixedEol = false, bom = true;
+    bool badUtf8 = false;                   // ANSI for bytes that aren't UTF-8 (the status bar says so)
 };
 struct NoteSession {
     std::vector<NoteTabState> tabs;

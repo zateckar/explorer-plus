@@ -23,8 +23,14 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <algorithm>
+#include <chrono>
 #include <climits>
+#include <condition_variable>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
 
 namespace {
 
@@ -45,6 +51,8 @@ const size_t kPiece = 1 << 16;              // then this many at a time (some 4 
 const long kLexChunk = 1 << 16;             // lexed this many at a time; a lexer state kept every 32K
 const long kFar = 1 << 20;                  // a part shown further than this past the known states: lexed from a guess
 const UINT kKeepDelayMs = 1000;
+const int kKeepWaitMs = 3000;               // (the kept files' writer, at the end: waited for this long at most)
+const int kKeepEndWaitMs = 10000;           // (a file it is still writing then: its write waited for this long)
 const ULONGLONG kMaxBytes = 64ull << 20;    // bigger files aren't opened
 const int kTipPlus = 10000;                 // the tooltip of "+" (tabs: their index + 1)
 const UINT s_findMsg = RegisterWindowMessageW(FINDMSGSTRINGW);
@@ -63,7 +71,8 @@ enum Cmd : UINT {
     CMD_FORMAT, CMD_COMPACT,
     CMD_ENC = 200,                          // + TextEncoding
     CMD_EOL = 220,                          // + LineEnding
-    CMD_LANGAUTO = 239, CMD_LANG = 240,     // + Lang
+    CMD_LANGAUTO = 239, CMD_LANG = 240,     // + Lang (24 of them)
+    CMD_REOPEN = 280,                       // + TextEncoding: File > Reopen with encoding
 };
 
 const wchar_t* const kMenuNames[] = { L"File", L"Edit", L"View" };
@@ -87,6 +96,7 @@ struct Tab {
     // its file as read (TextFile's): what saving would change in it is asked once before it is;
     // UTF-16 found without a BOM is saved without one
     bool lossy = false, mixedEol = false, bom = true;
+    bool badUtf8 = false;                   // ANSI only for bytes that aren't UTF-8 (the status bar says so)
     int pendingTop = -1;                    // (restored: the first line to show, once it is shown)
     CHARRANGE pendingSel{ -1, -1 };         // (restored: the selection, once its text is in)
     bool loading = false;                   // (text or look set here: no change of the user's)
@@ -212,6 +222,7 @@ void take_read_flags(Tab& t, const TextFile& f) {
     t.lossy = f.lossy;
     t.mixedEol = f.mixedEol;
     t.bom = f.bom;
+    t.badUtf8 = f.badUtf8;
 }
 
 enum class Read { Ok, Failed, TooBig };
@@ -240,6 +251,128 @@ Read read_bytes(const std::wstring& path, std::string& out, ULONGLONG limit = kM
 bool write_own(const std::wstring& path, std::string_view data, std::string_view more = {}) {
     std::wstring tmp = path + L".tmp";
     return write_new(tmp, data, more) == Wrote::Ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+// The kept files are written by one background thread (a flush of a big text takes long: not
+// the window's). Snapshots queue here by file, the newest of a file replacing the one queued.
+// The end of the session writes what is left itself (keep_now), so a file is never written by two
+// at once: the writer is waited for, and a file it is still writing is left to it.
+struct KeepJob {
+    std::wstring path;
+    std::string head;                       // the bytes first: a text's BOM, or the session
+    std::wstring body;                      // a text's characters (after `head`)
+    bool session = false;                   // the session file: written only when it changed
+};
+struct KeepWriter {
+    std::mutex mx;
+    std::condition_variable cv;             // a job queued, or one done
+    std::map<std::wstring, KeepJob> queue;  // by path
+    std::set<std::wstring> busy;            // the files being written now (by the writer, or the window's own)
+    std::set<std::wstring> cancelled;       // forgotten while being written: deleted when that write ends
+    std::string savedSession;               // the session as last written
+    bool failed = false;                    // a write failed: the changed texts are written again next time
+    bool running = false;                   // the thread is up (else the files are written here)
+};
+
+bool keep_write(const KeepJob& j) {
+    return write_own(j.path, j.head, std::string_view((const char*)j.body.data(), j.body.size() * sizeof(wchar_t)));
+}
+
+// a write's outcome, its file no longer busy (the lock held). True: the file was forgotten while
+// it was written, so it is deleted now (by the caller, the lock let go)
+bool keep_finish(KeepWriter& w, const KeepJob& j, bool ok) {
+    w.busy.erase(j.path);
+    if (!ok) w.failed = true;
+    else if (j.session) w.savedSession = j.head;
+    w.cv.notify_all();
+    return w.cancelled.erase(j.path) > 0;
+}
+
+// a write by the window's own thread (its file busy meanwhile, as the writer's are)
+bool keep_write_here(KeepWriter& w, const KeepJob& j) {
+    {
+        std::lock_guard lk(w.mx);
+        w.busy.insert(j.path);
+    }
+    bool ok = keep_write(j);
+    bool gone = false;
+    {
+        std::lock_guard lk(w.mx);
+        gone = keep_finish(w, j, ok);
+    }
+    if (gone) DeleteFileW(j.path.c_str());
+    return ok;
+}
+
+void keep_writer_loop(KeepWriter& w) {
+    std::unique_lock lk(w.mx);
+    for (;;) {
+        w.cv.wait(lk, [&] { return !w.queue.empty(); });
+        auto it = w.queue.begin();
+        KeepJob job = std::move(it->second);
+        w.queue.erase(it);
+        w.busy.insert(job.path);            // (taken and marked busy under one lock: keep_forget sees it)
+        lk.unlock();
+        bool ok = keep_write(job);
+        lk.lock();
+        if (keep_finish(w, job, ok)) {
+            lk.unlock();
+            DeleteFileW(job.path.c_str());
+            lk.lock();
+        }
+    }
+}
+
+KeepWriter& keep_writer() {
+    static KeepWriter& w = []() -> KeepWriter& {
+        auto* k = new KeepWriter;           // (never freed: the thread lives as long as the process)
+        try {
+            std::thread(keep_writer_loop, std::ref(*k)).detach();
+            k->running = true;
+        } catch (...) {}                    // (no thread: written here)
+        return *k;
+    }();
+    return w;
+}
+
+// until the writer has nothing queued or in progress (at most `ms`)
+void keep_wait(KeepWriter& w, int ms) {
+    std::unique_lock lk(w.mx);
+    w.cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return w.queue.empty() && w.busy.empty(); });
+}
+
+// the jobs to the writer: each file's newest replacing the one queued for it
+void keep_queue(std::vector<KeepJob>& jobs) {
+    KeepWriter& w = keep_writer();
+    if (!w.running) {
+        for (auto& j : jobs) keep_write_here(w, j);
+        return;
+    }
+    {
+        std::lock_guard lk(w.mx);
+        for (auto& j : jobs) {
+            std::wstring path = j.path;
+            w.queue.insert_or_assign(path, std::move(j));
+        }
+    }
+    w.cv.notify_all();
+}
+
+// a kept file going: its queued write dropped, and one in progress let finish first. If it is
+// still in progress after the wait, the writer deletes it itself when that write ends (a delete
+// now would be undone by the write landing after it)
+void keep_forget(const std::wstring& path) {
+    KeepWriter& w = keep_writer();
+    {
+        std::unique_lock lk(w.mx);
+        w.queue.erase(path);
+        bool free = w.cv.wait_for(lk, std::chrono::milliseconds(kKeepWaitMs), [&] { return !w.busy.count(path); });
+        if (!free) {
+            w.cancelled.insert(path);
+            return;
+        }
+    }
+    DeleteFileW(path.c_str());
 }
 
 // next to the settings file (tests: theirs)
@@ -1249,7 +1382,7 @@ void drop_tab(Notepad& n, int i) {
     Tab& t = *n.tabs[i];
     if (!t.cache.empty()) {
         std::wstring dir = notes_dir();
-        if (!dir.empty()) DeleteFileW((dir + L"\\" + t.cache).c_str());
+        if (!dir.empty()) keep_forget(dir + L"\\" + t.cache);
     }
     if (t.doc) t.doc->Release();
     DestroyWindow(t.edit);
@@ -1518,6 +1651,7 @@ bool save(Notepad& n, Tab& t, bool as) {
     t.dirty = true;                         // (the name may have changed either way)
     set_dirty(n, t, false);
     t.cacheStale = false;
+    t.badUtf8 = false;                      // (saved: what was read is what the file is now)
     layout(n);
     invalidate_status(n);
     keep_soon(n);
@@ -1549,22 +1683,125 @@ void check_files(Notepad& n) {
     invalidate_status(n);
 }
 
+// the start of line `line` (from 0; CR ends a line) of a text, or its end when it has fewer
+size_t line_start_in(const std::wstring& s, long line) {
+    size_t at = 0;
+    for (long k = 0; k < line; ++k) {
+        size_t next = s.find(L'\r', at);
+        if (next == std::wstring::npos) return s.size();
+        at = next + 1;
+    }
+    return at;
+}
+
+// the column (characters from its line's start) of cp, as the file's lines count them
+long column_at(Tab& t, long cp) {
+    ITextRange* r = nullptr;
+    long start = cp;
+    if (t.doc && SUCCEEDED(t.doc->Range(cp, cp, &r)) && r) {
+        if (FAILED(r->StartOf(tomParagraph, tomMove, nullptr)) || FAILED(r->GetStart(&start))) start = cp;
+        r->Release();
+    }
+    return cp - start;
+}
+
+// the first line shown is the one holding cp (the box's lines as wrapped: found by scrolling a
+// step at a time, its own answers for the first character shown)
+void scroll_top_to(HWND e, long cp) {
+    auto first_at = [&](long v) {
+        int now = (int)SendMessageW(e, EM_GETFIRSTVISIBLELINE, 0, 0);
+        SendMessageW(e, EM_LINESCROLL, 0, v - now);
+        POINTL origin{ 0, 0 };
+        return (long)SendMessageW(e, EM_CHARFROMPOS, 0, (LPARAM)&origin);
+    };
+    // the first visible line whose first character is past cp; the one before holds cp
+    long lo = 0, hi = text_length(e) + 1;
+    while (lo < hi) {
+        long mid = lo + (hi - lo) / 2;
+        if (first_at(mid) > cp) hi = mid;
+        else lo = mid + 1;
+    }
+    first_at(std::max(lo - 1, 0L));
+}
+
+// File > Reopen with encoding: the file read again in `enc`, as a fresh load (no undo history).
+// The unsaved changes go, asked first. The caret and the top line stay on their lines.
+void reopen(Notepad& n, Tab& t, TextEncoding enc) {
+    if (t.path.empty()) return;
+    if (t.dirty && MessageBoxW(n.wnd, (L"Reopening discards your changes to " + tab_name(t) + L".").c_str(), L"Notepad",
+                               MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2) != IDOK)
+        return;
+    std::string bytes;
+    Read r = read_bytes(t.path, bytes);
+    if (r != Read::Ok) {
+        std::wstring why = r == Read::TooBig ? L"This file is too large for the Notepad (over 64 MB):" : L"This file couldn't be opened:";
+        MessageBoxW(n.wnd, (why + L"\n" + t.path).c_str(), L"Notepad", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    TextFile f = text_decode_as(bytes, enc);
+    if (f.binary) {
+        MessageBoxW(n.wnd, (std::wstring(L"This file isn't text in ") + encoding_name(enc) + L".\nNothing was changed.").c_str(),
+                    L"Notepad", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    // the caret and the top, by the old text's logical lines (the box's own lines are the wrapped
+    // ones). A caret past what is loaded of a big text (its rest still coming in) is not placed
+    CHARRANGE cr = t.pendingSel.cpMin >= 0 ? t.pendingSel : selection(t.edit);
+    long loaded = text_length(t.edit);
+    long line = 0, col = 0, topLine = -1;
+    if (cr.cpMin <= loaded) {
+        line = file_line(n, t, cr.cpMin, t.lineCp, t.lineNo) - 1;
+        col = column_at(t, cr.cpMin);
+    }
+    if (t.pendingTop < 0) {                 // (a restored tab not shown yet: its top comes later, as saved)
+        POINTL origin{ 0, 0 };
+        long topCp = (long)SendMessageW(t.edit, EM_CHARFROMPOS, 0, (LPARAM)&origin);
+        if (topCp <= loaded) topLine = file_line(n, t, topCp, t.lineCp, t.lineNo) - 1;
+    }
+    // the same line and column of the new text (its lines end with CR), clamped to the line's end
+    size_t at = line_start_in(f.text, line);
+    size_t end = std::min(f.text.find(L'\r', at), f.text.size());
+    long pos = (long)(at + std::min<size_t>((size_t)std::max(col, 0L), end - at));
+    long topPos = topLine >= 0 ? (long)line_start_in(f.text, topLine) : -1;
+    t.enc = f.enc;
+    t.eol = f.eol;
+    take_read_flags(t, f);                  // (lossy, mixed line endings, BOM, the guess: from this read)
+    t.fileTime = write_time(t.path);
+    set_text(n, t, f.text);
+    t.pendingSel = { pos, pos };
+    t.pendingTop = -1;
+    apply_pending(n, t);
+    if (topPos >= 0 && t.rest.empty()) scroll_top_to(t.edit, topPos);   // (a big text still loading: its top stays)
+    set_dirty(n, t, false);
+    t.cacheStale = false;
+    invalidate_status(n);
+    request_colour(n);
+    keep_soon(n);                           // (its kept text goes with the change)
+}
+
 // ------------------------------------------------------------------
 // keeping the tabs (the session, and each unsaved text) in the notes folder
 // ------------------------------------------------------------------
 void keep_soon(Notepad& n) { if (n.wnd) SetTimer(n.wnd, TIMER_KEEP, kKeepDelayMs, nullptr); }
 
-// an unsaved text, as the box holds it (UTF-16, lines ended with CR: read back as any file is):
-// not converted, not copied (50 MB in 70 ms)
-bool keep_text(Tab& t, const std::wstring& path) {
+// an unsaved text, copied out of the box for the writer (UTF-16, lines ended with CR: read back as
+// any file is). Still on this thread: the copy of the box's text is the part that takes time
+bool snapshot_text(Tab& t, std::wstring& out) {
     ITextRange* r = nullptr;
     if (!t.doc || FAILED(t.doc->Range(0, text_length(t.edit), &r)) || !r) return false;
     BSTR bs = nullptr;
-    bool ok = SUCCEEDED(r->GetText(&bs)) &&
-              write_own(path, std::string_view("\xFF\xFE", 2), std::string_view((const char*)bs, bs ? SysStringByteLen(bs) : 0));
+    bool ok = SUCCEEDED(r->GetText(&bs));
+    if (ok && bs) out.assign(bs, SysStringLen(bs));
+    else if (ok) out.clear();
     SysFreeString(bs);
     r->Release();
     return ok;
+}
+
+// the changed texts are written again next time (a write failed since)
+void keep_mark_stale(Notepad& n) {
+    for (auto& tp : n.tabs)
+        if (tp->dirty) tp->cacheStale = true;
 }
 
 std::wstring new_cache_name(const std::wstring& dir) {
@@ -1590,6 +1827,7 @@ NoteTabState tab_state(Tab& t) {
     st.lossy = t.lossy;
     st.mixedEol = t.mixedEol;
     st.bom = t.bom;
+    st.badUtf8 = t.badUtf8;
     CHARRANGE cr = t.pendingSel.cpMin >= 0 ? t.pendingSel : selection(t.edit);
     st.selStart = cr.cpMin;
     st.selEnd = cr.cpMax;
@@ -1597,10 +1835,19 @@ NoteTabState tab_state(Tab& t) {
     return st;
 }
 
-bool keep_now(Notepad& n) {
-    if (n.wnd) KillTimer(n.wnd, TIMER_KEEP);
+// the kept files as they are now, copied out for the writer: the session, and the text of each
+// tab changed since it was last kept (a copy now: the tab may change on). False: a text couldn't
+// be copied (it stays changed, and is tried again)
+bool keep_snapshot(Notepad& n, std::vector<KeepJob>& jobs) {
     std::wstring dir = notes_dir();
     if (dir.empty()) return false;
+    bool failed = false;
+    {
+        KeepWriter& w = keep_writer();
+        std::lock_guard lk(w.mx);
+        failed = std::exchange(w.failed, false);
+    }
+    if (failed) keep_mark_stale(n);
     NoteSession s;
     s.active = std::max(0, n.active);
     s.wrap = n.wrap;
@@ -1627,18 +1874,70 @@ bool keep_now(Notepad& n) {
             }
             if (t.cacheStale) {
                 finish_loading(n, t);
-                if (keep_text(t, dir + L"\\" + t.cache)) t.cacheStale = false;
-                else ok = false;
+                KeepJob j;
+                j.path = dir + L"\\" + t.cache;
+                j.head.assign("\xFF\xFE", 2);
+                if (snapshot_text(t, j.body)) {
+                    t.cacheStale = false;
+                    jobs.push_back(std::move(j));
+                } else {
+                    ok = false;
+                }
             }
             st.cache = t.cache;
         } else if (!t.cache.empty()) {
-            DeleteFileW((dir + L"\\" + t.cache).c_str());
+            keep_forget(dir + L"\\" + t.cache);      // (gone: nothing to keep)
             t.cache.clear();
         }
         s.tabs.push_back(std::move(st));
     }
     for (auto& st : n.unread) s.tabs.push_back(st);         // (as they were: tried again next time too)
-    return write_own(dir + L"\\session.ini", text_encode(note_session_serialize(s), TextEncoding::Utf16Le, LineEnding::CrLf)) && ok;
+    KeepJob sj;
+    sj.path = dir + L"\\session.ini";
+    sj.session = true;
+    sj.head = text_encode(note_session_serialize(s), TextEncoding::Utf16Le, LineEnding::CrLf);
+    jobs.push_back(std::move(sj));
+    return ok;
+}
+
+// the timer's: the snapshot handed to the writer, the window not kept waiting
+void keep_queue_now(Notepad& n) {
+    if (n.wnd) KillTimer(n.wnd, TIMER_KEEP);
+    std::vector<KeepJob> jobs;
+    keep_snapshot(n, jobs);
+    keep_queue(jobs);
+}
+
+// the end (the last tab closed, the window closed, the session ended): the writer's queued files
+// first, at most kKeepWaitMs, then this snapshot written here. A file the writer is still writing
+// is left to it. False: a file wasn't written (its text stays changed: tried again next time).
+bool keep_now(Notepad& n) {
+    if (n.wnd) KillTimer(n.wnd, TIMER_KEEP);
+    KeepWriter& w = keep_writer();
+    keep_wait(w, kKeepWaitMs);
+    std::vector<KeepJob> snap;
+    bool ok = keep_snapshot(n, snap);
+    // what the writer had not taken yet, and the snapshot: the newer of each file
+    std::map<std::wstring, KeepJob> jobs;
+    std::string saved;
+    {
+        std::lock_guard lk(w.mx);
+        jobs.swap(w.queue);
+        saved = w.savedSession;
+    }
+    for (auto& j : snap) jobs.insert_or_assign(j.path, std::move(j));
+    for (auto& [path, j] : jobs) {
+        if (j.session && j.head == saved) continue;         // (nothing changed since it was written)
+        {
+            // (a write of this file still in progress: its newest text goes after it, not at once)
+            std::unique_lock lk(w.mx);
+            w.cv.wait_for(lk, std::chrono::milliseconds(kKeepEndWaitMs), [&] { return !w.busy.count(path); });
+            if (w.busy.count(path)) { ok = false; continue; }
+        }
+        if (!keep_write_here(w, j)) ok = false;
+    }
+    if (!ok) keep_mark_stale(n);
+    return ok;
 }
 
 // a tab as it was left, last: `f` its text (`kept`: its unsaved text, from the notes folder)
@@ -1659,6 +1958,7 @@ Tab* restore_tab(Notepad& n, const NoteTabState& st, TextFile& f, bool kept) {
         t->lossy = st.lossy;                // (its file's, not the kept text's)
         t->mixedEol = st.mixedEol;
         t->bom = st.bom;
+        t->badUtf8 = st.badUtf8;
     } else {
         t->fileTime = st.path.empty() ? 0 : write_time(st.path);
         take_read_flags(*t, f);
@@ -1698,6 +1998,7 @@ Tab* defer_tab(Notepad& n, const NoteTabState& st, bool kept) {
     t->lossy = st.lossy;
     t->mixedEol = st.mixedEol;
     t->bom = st.bom;
+    t->badUtf8 = st.badUtf8;
     t->dirty = kept;
     if (kept) t->cache = st.cache;
     t->pendingSel = { st.selStart, st.selEnd };
@@ -2275,6 +2576,14 @@ HMENU syntax_menu(Tab* t) {
 // ------------------------------------------------------------------
 // menus and commands
 // ------------------------------------------------------------------
+// the encodings a file can be read again in (the same list as the encoding commands')
+HMENU reopen_menu() {
+    HMENU m = CreatePopupMenu();
+    for (int e = 0; e < (int)TextEncoding::Count; ++e)
+        AppendMenuW(m, MF_STRING, CMD_REOPEN + e, encoding_name((TextEncoding)e));
+    return m;
+}
+
 HMENU build_menu(Notepad& n, int which) {
     HMENU m = CreatePopupMenu();
     Tab* t = cur(n);
@@ -2295,6 +2604,7 @@ HMENU build_menu(Notepad& n, int which) {
         for (int e = 0; e < (int)LineEnding::Count; ++e)
             AppendMenuW(eol, MF_STRING | (t && (int)t->eol == e ? MF_CHECKED : 0), CMD_EOL + e, line_ending_name((LineEnding)e));
         AppendMenuW(m, MF_POPUP | (t ? 0 : MF_GRAYED), (UINT_PTR)enc, L"Encoding");
+        AppendMenuW(m, MF_POPUP | (t && !t->path.empty() ? 0 : MF_GRAYED), (UINT_PTR)reopen_menu(), L"Reopen with encoding");
         AppendMenuW(m, MF_POPUP | (t ? 0 : MF_GRAYED), (UINT_PTR)eol, L"Line endings");
         sep();
         add(CMD_CLOSETAB, L"Close tab\tCtrl+W");
@@ -2430,17 +2740,26 @@ void command(Notepad& n, UINT id) {
     if (id >= CMD_ENC && id < CMD_ENC + (UINT)TextEncoding::Count) {
         if (t && t->enc != (TextEncoding)(id - CMD_ENC)) {
             // a file's text is kept as read: a wrong reading would be saved for good in the new encoding
+            // (File > Reopen with encoding reads it again, the right way)
             if (!t->path.empty() &&
                 MessageBoxW(n.wnd, L"The text stays as it was read. If the file was read in the wrong encoding, "
-                                   L"the wrong characters are saved for good.\n\nChange the encoding?",
+                                   L"the wrong characters are saved for good.\n\n"
+                                   L"To read the file again in another encoding, use File > Reopen with encoding.\n\n"
+                                   L"Change the encoding anyway?",
                             L"Notepad", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
                 return;
             t->enc = (TextEncoding)(id - CMD_ENC);
             t->bom = true;                  // (chosen: with its BOM)
+            t->badUtf8 = false;             // (chosen: no longer the guess)
             set_dirty(n, *t, true);
             invalidate_status(n);
             keep_soon(n);
         }
+        return;
+    }
+    if (id >= CMD_REOPEN && id < CMD_REOPEN + (UINT)TextEncoding::Count) {
+        if (t) reopen(n, *t, (TextEncoding)(id - CMD_REOPEN));
+        if ((t = cur(n))) SetFocus(t->edit);
         return;
     }
     if (id >= CMD_EOL && id < CMD_EOL + (UINT)LineEnding::Count) {
@@ -2728,7 +3047,7 @@ void paint_status(Notepad& n, HDC dc, const RECT& rc) {
         std::to_wstring(t->zoom) + L"%",
         lang_name(t->lang),
         line_ending_name(t->eol),
-        encoding_name(t->enc),
+        t->enc == TextEncoding::Ansi && t->badUtf8 ? L"ANSI (not valid UTF-8)" : encoding_name(t->enc),
     };
     SetTextColor(dc, c.text);
     int x = rc.right - px(n, 8);
@@ -2917,6 +3236,8 @@ void on_down(Notepad& n, POINT pt) {
             if (enc) {
                 for (int e = 0; e < (int)TextEncoding::Count; ++e)
                     AppendMenuW(m, MF_STRING | ((int)t->enc == e ? MF_CHECKED : 0), CMD_ENC + e, encoding_name((TextEncoding)e));
+                AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(m, MF_POPUP | (t->path.empty() ? MF_GRAYED : 0), (UINT_PTR)reopen_menu(), L"Reopen with encoding");
             } else {
                 for (int e = 0; e < (int)LineEnding::Count; ++e)
                     AppendMenuW(m, MF_STRING | ((int)t->eol == e ? MF_CHECKED : 0), CMD_EOL + e, line_ending_name((LineEnding)e));
@@ -3186,7 +3507,7 @@ LRESULT CALLBACK notepad_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_TIMER:
-            if (wp == TIMER_KEEP) keep_now(n);
+            if (wp == TIMER_KEEP) keep_queue_now(n);
             if (wp == TIMER_WORK) work_step(n);
             if (wp == TIMER_UNREAD && retry_unread(n)) KillTimer(hwnd, TIMER_UNREAD);
             return 0;
@@ -3294,6 +3615,7 @@ LRESULT CALLBACK notepad_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_CLOSE: on_close(n); return 0;
         case WM_DESTROY:
+            keep_now(n);                    // (the writer's end: nothing left queued; an unchanged session isn't written again)
             KillTimer(hwnd, TIMER_KEEP);
             set_app_id(hwnd, false);
             if (n.find) DestroyWindow(n.find);

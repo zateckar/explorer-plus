@@ -113,6 +113,23 @@ void set_line_ends(std::wstring& s, const LineEnds& c, const wchar_t* nl) {
     else s.resize(size);
 }
 
+// what both decoders leave to do: the ANSI's lossy check (bytes it has no character for), NUL
+// characters (not a text), the line endings (the most used one; the text all CR)
+void decode_finish(TextFile& f, std::wstring& w, const std::string& bytes) {
+    if (f.enc == TextEncoding::Ansi && !w.empty()) {
+        // (bytes the code page has no character for don't come back the same)
+        std::string back(bytes.size(), '\0');
+        int len = WideCharToMultiByte(ansi_cp(), 0, w.data(), (int)w.size(), back.data(), (int)bytes.size(), nullptr, nullptr);
+        f.lossy = len != (int)bytes.size() || back != bytes;
+    }
+    f.binary = w.find(L'\0') != std::wstring::npos;
+    LineEnds c = count_line_ends(w);
+    f.mixedEol = (c.crs > 0) + (c.lfs > 0) + (c.pairs > 0) > 1;
+    f.eol = c.lfs > c.pairs && c.lfs >= c.crs ? LineEnding::Lf : c.crs > c.pairs && c.crs > c.lfs ? LineEnding::Cr : LineEnding::CrLf;
+    set_line_ends(w, c, L"\r");
+    f.text.swap(w);
+}
+
 } // namespace
 
 TextFile text_decode(const std::string& bytes) {
@@ -126,6 +143,7 @@ TextFile text_decode(const std::string& bytes) {
         f.enc = TextEncoding::Utf8Bom;
     } else if (bomUtf8) {
         f.enc = TextEncoding::Ansi;
+        f.badUtf8 = true;
         w = from_codepage(ansi_cp(), bytes.data(), n, false);
     } else if (n >= 2 && p[0] == 0xFF && p[1] == 0xFE) {
         f.enc = TextEncoding::Utf16Le;
@@ -156,23 +174,48 @@ TextFile text_decode(const std::string& bytes) {
             w = from_codepage(CP_UTF8, bytes.data(), n, true, &utf8);
             if (!utf8) {
                 f.enc = TextEncoding::Ansi;
+                f.badUtf8 = true;
                 w = from_codepage(ansi_cp(), bytes.data(), n, false);
             }
         }
     }
-    if (f.enc == TextEncoding::Ansi && !w.empty()) {
-        // (bytes the code page has no character for don't come back the same)
-        std::string back(n, '\0');
-        int len = WideCharToMultiByte(ansi_cp(), 0, w.data(), (int)w.size(), back.data(), (int)n, nullptr, nullptr);
-        f.lossy = len != (int)n || back != bytes;
+    decode_finish(f, w, bytes);
+    return f;
+}
+
+TextFile text_decode_as(const std::string& bytes, TextEncoding enc) {
+    TextFile f;
+    f.enc = enc;
+    const auto* p = (const unsigned char*)bytes.data();
+    size_t n = bytes.size();
+    std::wstring w;
+    switch (enc) {
+        case TextEncoding::Utf8:
+        case TextEncoding::Utf8Bom: {
+            // (the BOM goes for Utf8Bom only: that one writes it back)
+            size_t skip = enc == TextEncoding::Utf8Bom && n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF ? 3 : 0;
+            bool valid = true;
+            w = from_codepage(CP_UTF8, bytes.data() + skip, n - skip, true, &valid);
+            if (!valid) {                       // (the bytes that aren't UTF-8 become U+FFFD: saving changes them)
+                w = from_codepage(CP_UTF8, bytes.data() + skip, n - skip, false);
+                f.lossy = true;
+            }
+            break;
+        }
+        case TextEncoding::Utf16Le:
+        case TextEncoding::Utf16Be: {
+            bool be = enc == TextEncoding::Utf16Be;
+            f.bom = n >= 2 && (be ? p[0] == 0xFE && p[1] == 0xFF : p[0] == 0xFF && p[1] == 0xFE);
+            size_t skip = f.bom ? 2 : 0;
+            w = from_utf16(p + skip, n - skip, be);
+            f.lossy = (n - skip) % 2 != 0;      // (an odd byte at the end)
+            break;
+        }
+        default:                                // ANSI
+            w = from_codepage(ansi_cp(), bytes.data(), n, false);
+            break;
     }
-    f.binary = w.find(L'\0') != std::wstring::npos;
-    // (the most used line ending; CRLF when none)
-    LineEnds c = count_line_ends(w);
-    f.mixedEol = (c.crs > 0) + (c.lfs > 0) + (c.pairs > 0) > 1;
-    f.eol = c.lfs > c.pairs && c.lfs >= c.crs ? LineEnding::Lf : c.crs > c.pairs && c.crs > c.lfs ? LineEnding::Cr : LineEnding::CrLf;
-    set_line_ends(w, c, L"\r");
-    f.text.swap(w);
+    decode_finish(f, w, bytes);
     return f;
 }
 
@@ -272,6 +315,7 @@ std::wstring note_session_serialize(const NoteSession& s) {
         if (t.lossy) d.set(sec, L"lossy", L"1");
         if (t.mixedEol) d.set(sec, L"mixedEol", L"1");
         if (!t.bom) d.set(sec, L"bom", L"0");
+        if (t.badUtf8) d.set(sec, L"badUtf8", L"1");
     }
     return ini_serialize(d);
 }
@@ -319,6 +363,7 @@ NoteSession note_session_parse(const std::wstring& text) {
         t.lossy = num(sec, L"lossy", 0) != 0;
         t.mixedEol = num(sec, L"mixedEol", 0) != 0;
         t.bom = num(sec, L"bom", 1) != 0;
+        t.badUtf8 = num(sec, L"badUtf8", 0) != 0;
         // (a tab with neither a file nor kept text has nothing to show)
         if (t.path.empty() && t.cache.empty() && !t.untitled) continue;
         s.tabs.push_back(std::move(t));

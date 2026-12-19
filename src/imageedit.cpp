@@ -3,6 +3,7 @@
 #include "shapes.h"
 #include "theme.h"
 #include "resource.h"
+#include "settings.h"
 #include "shell_utils.h"
 #include <gdiplus.h>
 #include <commdlg.h>
@@ -44,8 +45,15 @@ enum Btn : int {
     B_FILL, B_WIDTH, B_SIZE,
     B_UNDO, B_REDO, B_DELETE,
     B_RESIZE,
-    B_OPEN, B_COPY, B_SAVE, B_SAVEAS,
+    B_OPEN, B_COPY, B_QUALITY, B_SAVE, B_SAVEAS,
     B_COUNT
+};
+
+// one of the picture file's metadata tags (EXIF, GPS, colour profile, XMP), as GDI+ reads it
+struct Meta {
+    PROPID id = 0;
+    ULONG type = 0;
+    std::vector<BYTE> data;
 };
 
 struct Editor {
@@ -57,6 +65,8 @@ struct Editor {
     // the picture
     std::shared_ptr<const std::vector<uint32_t>> px;    // premultiplied BGRA, w x h
     int w = 0, h = 0;
+    // the file's metadata, written back on a save to JPEG, TIFF (and its colour profile to PNG); null: none
+    std::shared_ptr<const std::vector<Meta>> meta;
     std::wstring path;              // the file it is (saved to); empty: a screenshot not saved yet
     std::wstring name;              // in the title
     bool shot = false;              // made from a screenshot: the screenshot icon, its own taskbar button
@@ -301,17 +311,115 @@ const wchar_t* mime_for(const std::wstring& path) {
     return nullptr;
 }
 
+// the JPEG quality of a save (Maximum, High, Medium, Small); High unless another is chosen
+const int kJpegQualities[] = { 100, 95, 85, 75 };
+const wchar_t* const kJpegQualityNames[] = { L"Maximum", L"High", L"Medium", L"Small" };
+int jpeg_quality() {
+    int q = settings_pref(L"editorJpegQuality", 95);
+    for (int v : kJpegQualities)
+        if (v == q) return v;
+    return 95;
+}
+
+// the picture file's metadata as GDI+ reads it (a file it can't read: none)
+std::vector<Meta> read_meta(const std::wstring& path) {
+    std::vector<Meta> out;
+    gp::Bitmap src(path.c_str());
+    if (src.GetLastStatus() != gp::Ok) return out;
+    UINT size = 0, count = 0;
+    if (src.GetPropertySize(&size, &count) != gp::Ok || !count) return out;
+    std::vector<BYTE> buf(size);
+    auto* items = reinterpret_cast<gp::PropertyItem*>(buf.data());
+    if (src.GetAllPropertyItems(size, count, items) != gp::Ok) return out;
+    for (UINT i = 0; i < count; ++i) {
+        const gp::PropertyItem& it = items[i];
+        if (!it.value || !it.length) continue;
+        const BYTE* p = static_cast<const BYTE*>(it.value);
+        out.push_back({ it.id, it.type, std::vector<BYTE>(p, p + it.length) });
+    }
+    return out;
+}
+
+// the EXIF types of a tag holding a number: SHORT (2 bytes), LONG (4 bytes)
+constexpr ULONG kTypeShort = 3, kTypeLong = 4;
+constexpr PROPID kTagWidth = 0x0100, kTagHeight = 0x0101, kTagOrientation = 0x0112, kTagIcc = 0x8773,
+                 kTagExifWidth = 0xA002, kTagExifHeight = 0xA003;
+
+// the tag set to v in its own type; false: it can't hold v (the tag is dropped then)
+bool set_number(Meta& m, UINT v) {
+    if (m.type == kTypeShort && m.data.size() == 2 && v <= 0xFFFF) {
+        WORD x = (WORD)v;
+        memcpy(m.data.data(), &x, 2);
+        return true;
+    }
+    if (m.type == kTypeLong && m.data.size() == 4) {
+        DWORD x = v;
+        memcpy(m.data.data(), &x, 4);
+        return true;
+    }
+    return false;
+}
+
+// the tags carried to JPEG and TIFF: an allowlist, as the rest describe the old file's structure
+// (strips, tiles, compression, sample layout, JPEG tables) or its thumbnail (0x0201/0x0202,
+// 0x5000-0x5FFF). Descriptive IFD0 tags, GPS (GDI+ ids 0x0000-0x001F), the Exif sub-IFDs and XMP.
+// The IFD pointers (0x8769, 0x8825, 0xA005) go: GDI+ writes its own.
+bool carried_tag(PROPID id) {
+    if (id <= 0x001F) return true;                                   // (GPS)
+    switch (id) {
+        case 0x0100: case 0x0101:                                    // (the size: set to the picture's)
+        case 0x010E: case 0x010F: case 0x0110: case 0x0112: case 0x011A: case 0x011B: case 0x0128:
+        case 0x0131: case 0x0132: case 0x013B: case 0x02BC:          // (XMP)
+            return true;
+    }
+    if (id >= 0x8000 && id <= 0xAFFF) return id != 0x8769 && id != 0x8825 && id != 0xA005;
+    return false;
+}
+
+// a colour profile only if it is RGB (its header's colour space, bytes 16-19): a CMYK or grey one
+// on RGB pixels makes the colours wrong in viewers
+bool rgb_profile(const Meta& m) {
+    return m.data.size() >= 20 && memcmp(m.data.data() + 16, "RGB ", 4) == 0;
+}
+
+// the metadata to write with the picture as `mime` holds it: the colour profile to PNG too; to
+// JPEG and TIFF the carried tags, fixed to the pixels now (upright, the picture's own size)
+std::vector<Meta> meta_to_write(const Editor& e, const wchar_t* mime) {
+    std::vector<Meta> out;
+    if (!e.meta) return out;
+    bool jpegOrTiff = lstrcmpW(mime, L"image/jpeg") == 0 || lstrcmpW(mime, L"image/tiff") == 0;
+    if (!jpegOrTiff && lstrcmpW(mime, L"image/png") != 0) return out;
+    for (Meta m : *e.meta) {
+        if (m.id == kTagIcc) { if (rgb_profile(m)) out.push_back(std::move(m)); continue; }
+        if (!jpegOrTiff || !carried_tag(m.id)) continue;
+        bool keep = true;
+        if (m.id == kTagOrientation) keep = set_number(m, 1);            // (the pixels are upright already)
+        else if (m.id == kTagWidth || m.id == kTagExifWidth) keep = set_number(m, (UINT)e.w);
+        else if (m.id == kTagHeight || m.id == kTagExifHeight) keep = set_number(m, (UINT)e.h);
+        if (keep) out.push_back(std::move(m));
+    }
+    return out;
+}
+
 bool write_file(Editor& e, const std::wstring& file) {
     const wchar_t* mime = mime_for(file);
     CLSID clsid;
     if (!mime || !encoder(mime, clsid)) return false;
     bool jpeg = lstrcmpW(mime, L"image/jpeg") == 0;
     auto bmp = flatten(e, jpeg);
+    for (const Meta& m : meta_to_write(e, mime)) {
+        gp::PropertyItem item{};
+        item.id = m.id;
+        item.type = (WORD)m.type;
+        item.length = (ULONG)m.data.size();
+        item.value = const_cast<BYTE*>(m.data.data());
+        bmp->SetPropertyItem(&item);           // (a tag GDI+ can't take: left out)
+    }
     // (written beside it, then put in its place: a failed write leaves the old one)
     std::wstring tmp = file + L".saving~";
     gp::Status st;
     if (jpeg) {
-        ULONG quality = 95;
+        ULONG quality = (ULONG)jpeg_quality();
         gp::EncoderParameters params;
         params.Count = 1;
         params.Parameter[0].Guid = gp::EncoderQuality;
@@ -435,19 +543,18 @@ bool save(Editor& e) {
     if (e.edit) end_text(e, true);
     if (!e.dirty && !e.path.empty()) return true;
     if (e.path.empty() || e.partial || !mime_for(e.path)) return save_as(e);
-    // the first save over the opened file: it is written again, so its camera details and colour
-    // profile may go and a JPEG is compressed again; asked once, Save as copy keeps the original
-    // (asked for the kinds that carry camera details or lose quality when compressed again)
-    auto rich = [](const std::wstring& p) {
-        const wchar_t* x = PathFindExtensionW(p.c_str());
-        for (const wchar_t* k : { L".jpg", L".jpeg", L".jpe", L".jfif", L".tif", L".tiff", L".heic", L".heif", L".webp", L".avif" })
-            if (_wcsicmp(x, k) == 0) return true;
-        return false;
-    };
-    if (!e.rewriteWarned && rich(e.path) && GetFileAttributesW(e.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    // the first save over the opened file asks once, where something is really lost: a JPEG is
+    // compressed again, a TIFF is written at 8 bits a channel (a deeper one loses depth). Save as
+    // keeps the original. (The metadata is written back, so it is not a reason to ask.)
+    const wchar_t* kind = mime_for(e.path);
+    bool jpegFile = lstrcmpW(kind, L"image/jpeg") == 0, tiffFile = lstrcmpW(kind, L"image/tiff") == 0;
+    if (!e.rewriteWarned && (jpegFile || tiffFile) && GetFileAttributesW(e.path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring what = jpegFile
+            ? L"Saving compresses the JPEG again, at quality " + std::to_wstring(jpeg_quality()) +
+              L" (JPEG quality in the toolbar)."
+            : L"Saving writes the TIFF again at 8 bits a channel, so a deeper picture loses depth.";
         int r = MessageBoxW(e.wnd,
-            (L"Saving writes the picture again. Camera details, colour profile and other metadata may be lost, "
-             L"and a JPEG is compressed again.\n\nYes: save over " + e.name + L".\nNo: save as a new file.").c_str(),
+            (what + L"\n\nYes: save over " + e.name + L".\nNo: save as a new file.").c_str(),
             L"Explorer Plus", MB_YESNOCANCEL | MB_ICONWARNING);
         if (r == IDCANCEL) return false;
         if (r == IDNO) return save_as(e);
@@ -827,11 +934,12 @@ int layout_bar(const Editor& e, int width, bool compact, RECT* buttons) {
     put(B_DELETE, tool);
     gap();
     put(B_RESIZE, tool);
-    int right = 4 * tool + 3 * sp + px(e, 8);
+    int right = 5 * tool + 4 * sp + px(e, 8);
     int need = x + px(e, 12) + right;
     x = std::max(x + px(e, 12), width - right);
     put(B_OPEN, tool);
     put(B_COPY, tool);
+    put(B_QUALITY, tool);
     put(B_SAVE, tool);
     put(B_SAVEAS, tool);
     return need;
@@ -1041,6 +1149,7 @@ void paint_bar(Editor& e, HDC dc, const RECT& rc) {
             case B_RESIZE: glyph(e, dc, L'\xE740', r, fg); break;
             case B_OPEN: glyph(e, dc, L'\xE838', r, fg); break;
             case B_COPY: glyph(e, dc, L'\xE8C8', r, fg); break;
+            case B_QUALITY: glyph(e, dc, L'\xE713', r, fg); break;
             case B_SAVE: glyph(e, dc, L'\xE74E', r, fg); break;
             case B_SAVEAS: glyph(e, dc, L'\xE792', r, fg); break;
         }
@@ -1864,6 +1973,22 @@ void menu_choice(Editor& e, int b) {
             if (e.edit) SetFocus(e.edit);
             break;
         }
+        case B_QUALITY: {                   // (the choice kept in the settings: every editor, every save)
+            HMENU m = CreatePopupMenu();
+            int cur = jpeg_quality();
+            for (int i = 0; i < (int)ARRAYSIZE(kJpegQualities); ++i) {
+                std::wstring t = std::wstring(kJpegQualityNames[i]) + L" (" + std::to_wstring(kJpegQualities[i]) +
+                                 (kJpegQualities[i] == 95 ? L", default)" : L")");
+                AppendMenuW(m, MF_STRING | (kJpegQualities[i] == cur ? MF_CHECKED : 0), (UINT_PTR)i + 1, t.c_str());
+            }
+            POINT pt{ e.btn[b].left, e.btn[b].bottom };
+            ClientToScreen(e.wnd, &pt);
+            UINT id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTBUTTON, pt.x, pt.y, e.wnd, nullptr);
+            DestroyMenu(m);
+            if (id) settings_set_pref(L"editorJpegQuality", kJpegQualities[id - 1]);
+            if (e.edit) SetFocus(e.edit);
+            break;
+        }
         case B_UNDO: undo_redo(e, true); break;
         case B_REDO: undo_redo(e, false); break;
         case B_DELETE: delete_selected(e); break;
@@ -1971,6 +2096,7 @@ const wchar_t* tip_text(int b) {
         case B_RESIZE: return L"Resize the picture (Ctrl+R)";
         case B_OPEN: return L"Open a picture (Ctrl+O)";
         case B_COPY: return L"Copy (Ctrl+C)";
+        case B_QUALITY: return L"JPEG quality of a save";
         case B_SAVE: return L"Save (Ctrl+S)";
         case B_SAVEAS: return L"Save as (Ctrl+Shift+S)";
     }
@@ -2196,6 +2322,8 @@ void imageedit_open_file(const std::wstring& path) {
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     ImageNote img;
     bool ok = image_decode_full(path, img) && img.pixels && img.w > 0 && img.h > 0;
+    std::shared_ptr<const std::vector<Meta>> meta;
+    if (ok) meta = std::make_shared<const std::vector<Meta>>(read_meta(path));
     SetCursor(old);
     if (!ok) {
         MessageBoxW(GetActiveWindow(), (L"Explorer Plus can't open this picture:\n" + path).c_str(), L"Explorer Plus",
@@ -2206,6 +2334,7 @@ void imageedit_open_file(const std::wstring& path) {
     e->px = img.pixels;
     e->w = img.w;
     e->h = img.h;
+    e->meta = meta;
     e->path = path;
     e->name = title_of(path);
     e->partial = img.partial;

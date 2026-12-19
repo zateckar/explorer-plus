@@ -1,6 +1,11 @@
 #pragma once
+#include <atomic>
 #include <complex>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -128,3 +133,58 @@ bool subtitle_for(const std::wstring& video, const std::wstring& candidate, std:
 // 'dOps' box (big-endian there, little-endian in OpusHead); false: no usable box (only
 // channel mapping family 0, mono / stereo, is converted)
 bool opus_head_from_dops(const uint8_t* desc, size_t size, uint8_t head[19]);
+
+// --- tags' loudness ---
+// The loudness (LUFS) a file's own gain tag stands for: ReplayGain 2 (REPLAYGAIN_TRACK_GAIN,
+// dB relative to -18 LUFS, the old 89 dB reference) and R128 (R128_TRACK_GAIN, Q7.8 in an
+// integer, relative to -23 LUFS: Opus)
+double lufs_from_replaygain(double gainDb);
+double lufs_from_r128(long long q78);
+bool parse_gain_db(const std::wstring& s, double& db);        // "-6.54 dB", "-6.54"; false: not a number
+// the track loudness from a file's head (its first bytes): ID3v2 TXXX frames (MP3), FLAC's
+// and Ogg Vorbis / Opus comments. false: no such tag (or none readable in the bytes given)
+bool tags_loudness(const uint8_t* data, size_t size, double& lufs);
+
+// --- files the player keeps ---
+// the file's size and last write (FILETIME, 100-ns units since 1601); false: can't be read
+bool media_file_stamp(const std::wstring& path, unsigned long long& size, long long& written);
+long long media_now_stamp();                                   // now, as a last write would be
+// a file's first `maxBytes` bytes; false: can't be read
+bool media_read_file(const std::wstring& file, std::string& raw, size_t maxBytes);
+
+// --- background work ---
+// A few threads for the player's reads (loudness, tags, file info). Urgent jobs go first.
+// A job gets the pool's cancel flag: set at shutdown, so it drops its result instead of
+// posting it. Shutdown drops the queued jobs and waits a while for the running ones; those
+// still running after that are left to finish on their own.
+// Lanes: Urgent first; Normal one job at a time (non-urgent loudness: the next tracks); Low
+// never more than all but two threads (a folder's tag reads: they can't hold up the rest).
+enum class PoolLane { Urgent, Normal, Low };
+class WorkPool {
+public:
+    using Job = std::function<void(const std::atomic<bool>& cancelled)>;
+    using ThreadHook = void (*)();                 // run on each thread at its start / end (COM there, say)
+    explicit WorkPool(unsigned threads, ThreadHook threadStart = nullptr, ThreadHook threadEnd = nullptr);
+    ~WorkPool();
+    WorkPool(const WorkPool&) = delete;
+    WorkPool& operator=(const WorkPool&) = delete;
+    void submit(Job job, PoolLane lane = PoolLane::Normal);     // thread-safe; after a shutdown the pool starts again
+    void shutdown(unsigned waitMs);
+private:
+    struct State;
+    static void run(std::shared_ptr<State> st, ThreadHook start, ThreadHook end);
+    std::mutex m_mx;                               // (m_st)
+    std::shared_ptr<State> m_st;
+    unsigned m_threads;
+    ThreadHook m_start, m_end;
+};
+WorkPool& media_pool();                            // the player's (player.cpp): four threads, for the process
+
+// Files written by one background writer: the latest text of a file wins, a text the file
+// already holds isn't written again, and writes of one file never overlap (the writer's or
+// one made here).
+void media_write_later(const std::wstring& file, std::wstring text, bool bak);   // bak: the old kept as .bak
+bool media_writes_wait(unsigned waitMs);           // the writes queued done; false: some still after that
+// written now, on this thread (after the writer's write of it in progress, up to waitMs; false:
+// not written)
+bool media_write_now(const std::wstring& file, const std::wstring& text, bool bak, unsigned waitMs);

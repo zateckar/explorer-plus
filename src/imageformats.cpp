@@ -10,8 +10,10 @@ namespace {
 const long long kMaxPixels = 1LL << 27;
 
 bool size_ok(long long w, long long h) { return w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= kMaxPixels; }
-// the most frames an animation is split into
+// the most frames an animation is split into, and the most its frames' copies of the shared
+// chunks may come to (each frame's PNG carries them: every frame with one 64 KB chunk fits)
 const size_t kMaxFrames = 4096;
+const size_t kMaxFrameBytes = (size_t)1 << 29;
 
 // and no more than `n` bytes can give, at most `perByte` pixels each (the format's longest run)
 bool size_ok(long long w, long long h, size_t n, long long perByte) {
@@ -94,39 +96,44 @@ bool tga_decode(const uint8_t* d, size_t n, RawImage& out) {
         }
         return colour(p, bpp, alphaPx);
     };
-    std::vector<uint32_t> raw((size_t)w * h);
-    size_t total = raw.size(), i = 0;
-    if (!rle) {
-        if (pos + total * pb > n) return false;
-        for (; i < total; ++i) raw[i] = read_px(d + pos + i * pb);
-    } else {
+    // the pixels in file order, each as put(index, value): no picture-sized copy of them
+    auto pixels = [&](auto&& put) -> bool {
+        size_t total = (size_t)w * h, i = 0;
+        if (!rle) {
+            if (pos + total * pb > n) return false;
+            for (; i < total; ++i) put(i, read_px(d + pos + i * pb));
+            return true;
+        }
+        size_t p = pos;
         while (i < total) {
-            if (pos >= n) return false;
-            unsigned hdr = d[pos++], count = (hdr & 0x7F) + 1;
+            if (p >= n) return false;
+            unsigned hdr = d[p++], count = (hdr & 0x7F) + 1;
             if (hdr & 0x80) {
-                if (pos + pb > n) return false;
-                uint32_t v = read_px(d + pos);
-                pos += pb;
-                for (unsigned k = 0; k < count && i < total; ++k) raw[i++] = v;
+                if (p + pb > n) return false;
+                uint32_t v = read_px(d + p);
+                p += pb;
+                for (unsigned k = 0; k < count && i < total; ++k) put(i++, v);
             } else {
-                if (pos + (size_t)count * pb > n) return false;
-                for (unsigned k = 0; k < count && i < total; ++k, pos += pb) raw[i++] = read_px(d + pos);
+                if (p + (size_t)count * pb > n) return false;
+                for (unsigned k = 0; k < count && i < total; ++k, p += pb) put(i++, read_px(d + p));
             }
         }
-    }
-    // 32-bit files that say nothing of alpha and have none: opaque
+        return true;
+    };
+    // 32-bit files that say nothing of alpha and have none: opaque (found in a first pass)
     bool useAlpha = true;
-    if (base == 2 && bpp == 32 && !alphaBits)
-        useAlpha = std::any_of(raw.begin(), raw.end(), [](uint32_t v) { return (v >> 24) != 0; });
+    if (base == 2 && bpp == 32 && !alphaBits) {
+        bool any = false;
+        if (!pixels([&](size_t, uint32_t v) { any = any || (v >> 24) != 0; })) return false;
+        useAlpha = any;
+    }
     bool rightToLeft = desc & 0x10, topDown = desc & 0x20;
-    for (unsigned y = 0; y < h; ++y)
-        for (unsigned x = 0; x < w; ++x) {
-            uint32_t v = raw[(size_t)y * w + x];
-            unsigned a = useAlpha ? v >> 24 : 255;
-            unsigned ty = topDown ? y : h - 1 - y, tx = rightToLeft ? w - 1 - x : x;
-            out.px[(size_t)ty * w + tx] = pm((v >> 16) & 255, (v >> 8) & 255, v & 255, a);
-        }
-    return true;
+    return pixels([&](size_t i, uint32_t v) {
+        unsigned y = (unsigned)(i / w), x = (unsigned)(i % w);
+        unsigned a = useAlpha ? v >> 24 : 255;
+        unsigned ty = topDown ? y : h - 1 - y, tx = rightToLeft ? w - 1 - x : x;
+        out.px[(size_t)ty * w + tx] = pm((v >> 16) & 255, (v >> 8) & 255, v & 255, a);
+    });
 }
 
 // ------------------------------------------------------------------
@@ -205,29 +212,30 @@ bool hdr_decode(const uint8_t* d, size_t n, RawImage& out) {
     char ya[2] = {}, xa[2] = {};
     if (sscanf(s.c_str(), "%c%c %ld %c%c %ld", &ys, &ya[0], &hh, &xs, &xa[0], &ww) != 6 || ya[0] != 'Y' || xa[0] != 'X')
         return false;
-    // (the new run codes give 16 pixels a byte at most; the old flat runs 64: the bound for both)
-    if (!size_ok(ww, hh, n, 64) || hh > (long)(n / 4)) return false;     // (each line at least 4 bytes)
+    // (the new run codes give 16 pixels a byte at most; the old flat runs far more, and a plain
+    // picture in them is real: 256, with only the output held whole now, decoded a row at a time)
+    if (!size_ok(ww, hh, n, 256) || hh > (long)(n / 4)) return false;     // (each line at least 4 bytes)
     bool bottomUp = ys == '+', rightToLeft = xs == '-';
-    std::vector<float> rgb((size_t)ww * hh * 3);
+    // one scanline's RGBE pixels into `sc`, from `p` on (moved past it); false: damaged
     std::vector<uint8_t> sc((size_t)ww * 4);
-    for (long y = 0; y < hh; ++y) {
-        if (pos + 4 > n) return false;
-        if (ww >= 8 && ww < 32768 && d[pos] == 2 && d[pos + 1] == 2 && !(d[pos + 2] & 0x80)) {
-            if ((long)((d[pos + 2] << 8) | d[pos + 3]) != ww) return false;
-            pos += 4;
+    auto scanline = [&](size_t& p) -> bool {
+        if (p + 4 > n) return false;
+        if (ww >= 8 && ww < 32768 && d[p] == 2 && d[p + 1] == 2 && !(d[p + 2] & 0x80)) {
+            if ((long)((d[p + 2] << 8) | d[p + 3]) != ww) return false;
+            p += 4;
             for (int c = 0; c < 4; ++c) {                  // each component run-length coded
                 long x = 0;
                 while (x < ww) {
-                    if (pos >= n) return false;
-                    unsigned cnt = d[pos++];
+                    if (p >= n) return false;
+                    unsigned cnt = d[p++];
                     if (cnt > 128) {
                         cnt -= 128;
-                        if (pos >= n || x + (long)cnt > ww) return false;
-                        uint8_t v = d[pos++];
+                        if (p >= n || x + (long)cnt > ww) return false;
+                        uint8_t v = d[p++];
                         for (unsigned k = 0; k < cnt; ++k) sc[(size_t)(x++) * 4 + c] = v;
                     } else {
-                        if (!cnt || pos + cnt > n || x + (long)cnt > ww) return false;
-                        for (unsigned k = 0; k < cnt; ++k) sc[(size_t)(x++) * 4 + c] = d[pos++];
+                        if (!cnt || p + cnt > n || x + (long)cnt > ww) return false;
+                        for (unsigned k = 0; k < cnt; ++k) sc[(size_t)(x++) * 4 + c] = d[p++];
                     }
                 }
             }
@@ -235,39 +243,56 @@ bool hdr_decode(const uint8_t* d, size_t n, RawImage& out) {
             long x = 0;
             int shift = 0;
             while (x < ww) {
-                if (pos + 4 > n) return false;
-                const uint8_t* p = d + pos;
-                pos += 4;
-                if (p[0] == 1 && p[1] == 1 && p[2] == 1 && x > 0) {
+                if (p + 4 > n) return false;
+                const uint8_t* q = d + p;
+                p += 4;
+                if (q[0] == 1 && q[1] == 1 && q[2] == 1 && x > 0) {
                     if (shift > 8) return false;    // (a line of 65535 pixels at most: two runs; more is damage, and a wider shift is undefined)
-                    long cnt = (long)p[3] << shift;
+                    long cnt = (long)q[3] << shift;
                     for (long k = 0; k < cnt && x < ww; ++k, ++x) std::memcpy(&sc[(size_t)x * 4], &sc[(size_t)(x - 1) * 4], 4);
                     shift += 8;
                 } else {
-                    std::memcpy(&sc[(size_t)(x++) * 4], p, 4);
+                    std::memcpy(&sc[(size_t)(x++) * 4], q, 4);
                     shift = 0;
                 }
             }
         }
-        long ty = bottomUp ? hh - 1 - y : y;
-        for (long x = 0; x < ww; ++x) {
-            const uint8_t* p = &sc[(size_t)x * 4];
-            float f = p[3] ? std::ldexp(1.0f, (int)p[3] - 136) : 0.0f;
-            float* o = &rgb[((size_t)ty * ww + (rightToLeft ? ww - 1 - x : x)) * 3];
-            o[0] = p[0] * f; o[1] = p[1] * f; o[2] = p[2] * f;
-        }
+        return true;
+    };
+    // where each line starts, so a line can be read again later without the picture kept (the
+    // file is then read again for the exposure and once more for the pixels)
+    std::vector<size_t> starts((size_t)hh);
+    size_t at = pos;
+    for (long y = 0; y < hh; ++y) {
+        starts[(size_t)y] = at;
+        if (!scanline(at)) return false;
     }
+    // every pixel in output order, as its float RGB (the sums below follow the same order)
+    auto each = [&](auto&& f) -> bool {
+        for (long ty = 0; ty < hh; ++ty) {
+            size_t p = starts[(size_t)(bottomUp ? hh - 1 - ty : ty)];
+            if (!scanline(p)) return false;
+            for (long tx = 0; tx < ww; ++tx) {
+                const uint8_t* q = &sc[(size_t)(rightToLeft ? ww - 1 - tx : tx) * 4];
+                float e = q[3] ? std::ldexp(1.0f, (int)q[3] - 136) : 0.0f;
+                float c[3] = { q[0] * e, q[1] * e, q[2] * e };
+                f((size_t)ty * ww + tx, c);
+            }
+        }
+        return true;
+    };
     // a picture within the screen's range as it is; a brighter one by Reinhard's operator
     // (extended: its brightest the screen's white), its exposure from its average (log)
     // luminance
     auto lum = [](const float* c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
     double logSum = 0, top = 0;
     size_t count = (size_t)ww * hh;
-    for (size_t i = 0; i < count; ++i) {
-        double l = lum(&rgb[i * 3]);
-        logSum += std::log(1e-4 + l);
-        top = std::max(top, l);
-    }
+    if (!each([&](size_t, const float* c) {
+            double l = lum(c);
+            logSum += std::log(1e-4 + l);
+            top = std::max(top, l);
+        }))
+        return false;
     bool map = top > 1.0;
     double key = map ? 0.18 / std::exp(logSum / (double)count) : 1.0, white2 = top * key * top * key;
     auto srgb = [](double v) {
@@ -275,13 +300,11 @@ bool hdr_decode(const uint8_t* d, size_t n, RawImage& out) {
         return (unsigned)std::clamp(v * 255.0 + 0.5, 0.0, 255.0);
     };
     if (!alloc(out, ww, hh, n, 256)) return false;
-    for (size_t i = 0; i < count; ++i) {
-        const float* c = &rgb[i * 3];
+    return each([&](size_t i, const float* c) {
         double r = c[0] * key, g = c[1] * key, b = c[2] * key;
         double l = 0.2126 * r + 0.7152 * g + 0.0722 * b, k = map && l > 0 ? (1.0 + l / white2) / (1.0 + l) : 1.0;
         out.px[i] = pm(srgb(r * k), srgb(g * k), srgb(b * k), 255);
-    }
-    return true;
+    });
 }
 
 // ------------------------------------------------------------------
@@ -314,7 +337,7 @@ bool psd_decode(const uint8_t* d, size_t n, RawImage& out) {
         for (unsigned i = 0; i < lb; ++i) len = (len << 8) | d[pos + i];
         pos += lb;
         if (len > n - pos) return false;
-        if (keep) keep->assign(d + pos, d + pos + len);
+        if (keep) keep->assign(d + pos, d + pos + std::min<uint64_t>(len, 768));   // (a palette's 768 bytes: no more is used)
         pos += (size_t)len;
         return true;
     };
@@ -326,27 +349,30 @@ bool psd_decode(const uint8_t* d, size_t n, RawImage& out) {
     // (every colour plane is packed at 64 bytes a byte at most: all of them together bound it)
     if (!alloc(out, w, h, n, 64 / (long long)need)) return false;
     size_t rowBytes = depth == 1 ? (w + 7) / 8 : (size_t)w * (depth / 8);
-    // the colour channels, planar, as 8-bit values
-    std::vector<std::vector<uint8_t>> planes(need, std::vector<uint8_t>((size_t)w * h));
+    // each colour channel's 8-bit values go into their own byte of out.px as its rows are read
+    // (no planes of their own; the colour is worked out from those bytes at the end)
     std::vector<uint8_t> row(rowBytes);
     auto take_row = [&](unsigned c, uint32_t y) {
         if (c >= need) return;
-        uint8_t* o = &planes[c][(size_t)y * w];
+        uint32_t* o = &out.px[(size_t)y * w];
+        unsigned sh = 8 * c;
         for (uint32_t x = 0; x < w; ++x) {
+            unsigned v = 0;
             switch (depth) {
-                case 1: o[x] = (row[x / 8] & (0x80 >> (x % 8))) ? 0 : 255; break;      // (1: black)
-                case 8: o[x] = row[x]; break;
-                case 16: o[x] = row[x * 2]; break;
+                case 1: v = (row[x / 8] & (0x80 >> (x % 8))) ? 0 : 255; break;      // (1: black)
+                case 8: v = row[x]; break;
+                case 16: v = row[x * 2]; break;
                 case 32: {
                     uint32_t bits = be32(&row[x * 4]);
                     float f;
                     std::memcpy(&f, &bits, 4);
-                    double v = std::clamp((double)f, 0.0, 1.0);
-                    v = v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1 / 2.4) - 0.055;
-                    o[x] = (uint8_t)(v * 255 + 0.5);
+                    double s = std::clamp((double)f, 0.0, 1.0);
+                    s = s <= 0.0031308 ? 12.92 * s : 1.055 * std::pow(s, 1 / 2.4) - 0.055;
+                    v = (uint8_t)(s * 255 + 0.5);
                     break;
                 }
             }
+            o[x] = (o[x] & ~(0xFFu << sh)) | (v << sh);
         }
     };
     if (compression == 0) {
@@ -393,16 +419,17 @@ bool psd_decode(const uint8_t* d, size_t n, RawImage& out) {
         return false;                                 // (ZIP: only in layers)
     }
     for (size_t i = 0, total = (size_t)w * h; i < total; ++i) {
+        uint32_t s = out.px[i];
+        unsigned c0 = s & 255, c1 = (s >> 8) & 255, c2 = (s >> 16) & 255, c3 = s >> 24;
         unsigned r, g, b;
-        if (mode == 3) { r = planes[0][i]; g = planes[1][i]; b = planes[2][i]; }
+        if (mode == 3) { r = c0; g = c1; b = c2; }
         else if (mode == 4) {                          // (stored inverted: 255 is no ink)
-            unsigned k = planes[3][i];
-            r = planes[0][i] * k / 255; g = planes[1][i] * k / 255; b = planes[2][i] * k / 255;
+            unsigned k = c3;
+            r = c0 * k / 255; g = c1 * k / 255; b = c2 * k / 255;
         } else if (mode == 2) {
-            unsigned v = planes[0][i];
-            if (palette.size() >= 768) { r = palette[v]; g = palette[256 + v]; b = palette[512 + v]; }
-            else r = g = b = v;
-        } else { r = g = b = planes[0][i]; }
+            if (palette.size() >= 768) { r = palette[c0]; g = palette[256 + c0]; b = palette[512 + c0]; }
+            else r = g = b = c0;
+        } else { r = g = b = c0; }
         out.px[i] = pm(r, g, b, 255);
     }
     return true;
@@ -498,19 +525,35 @@ bool own_image_decode(const std::wstring& ext, const uint8_t* data, size_t size,
 AnimCanvas::AnimCanvas(int w, int h) : m_w(std::max(1, w)), m_h(std::max(1, h)), m_px((size_t)m_w * m_h, 0) {}
 
 const std::vector<uint32_t>& AnimCanvas::add(const AnimFrame& f) {
+    // the part of the canvas `g` covers
+    auto clip = [&](const AnimFrame& g, int& x0, int& y0, int& x1, int& y1) {
+        x0 = std::max(0, g.x);
+        y0 = std::max(0, g.y);
+        x1 = (int)std::min<long long>(m_w, (long long)g.x + g.w);
+        y1 = (int)std::min<long long>(m_h, (long long)g.y + g.h);
+    };
     // the last frame's disposal first
+    int x0, y0, x1, y1;
     if (m_any) {
+        clip(m_last, x0, y0, x1, y1);
         if (m_last.dispose == AnimFrame::Clear) {
-            int x0 = std::max(0, m_last.x), y0 = std::max(0, m_last.y);
-            int x1 = (int)std::min<long long>(m_w, (long long)m_last.x + m_last.w);
-            int y1 = (int)std::min<long long>(m_h, (long long)m_last.y + m_last.h);
             if (x0 < x1)
                 for (int y = y0; y < y1; ++y) std::fill_n(m_px.data() + (size_t)y * m_w + x0, x1 - x0, 0u);
-        } else if (m_last.dispose == AnimFrame::Restore && m_saved.size() == m_px.size()) {
-            m_px = m_saved;
+        } else if (m_last.dispose == AnimFrame::Restore && x0 < x1 && y0 < y1 &&
+                   m_saved.size() == (size_t)(x1 - x0) * (size_t)(y1 - y0)) {
+            // (only that part was drawn over since it was saved: the rest of the canvas is as it was)
+            for (int y = y0; y < y1; ++y)
+                std::copy_n(m_saved.data() + (size_t)(y - y0) * (x1 - x0), x1 - x0, m_px.data() + (size_t)y * m_w + x0);
         }
     }
-    if (f.dispose == AnimFrame::Restore) m_saved = m_px;
+    // (a copy of the frame's place, not of the whole canvas: that is all a later Restore needs)
+    if (f.dispose == AnimFrame::Restore) {
+        clip(f, x0, y0, x1, y1);
+        m_saved.clear();
+        if (x0 < x1)
+            for (int y = y0; y < y1; ++y)
+                m_saved.insert(m_saved.end(), m_px.begin() + (size_t)y * m_w + x0, m_px.begin() + (size_t)y * m_w + x1);
+    }
     if (f.px)
         for (int y = 0; y < f.h; ++y) {
             int ty = f.y + y;
@@ -571,9 +614,10 @@ void put_chunk(std::vector<uint8_t>& v, const char* type, const uint8_t* data, s
 
 int anim_delay(int ms) { return ms <= 10 ? 100 : ms; }
 
-bool apng_split(const uint8_t* d, size_t n, int& canvasW, int& canvasH, std::vector<ApngFrame>& frames) {
+bool apng_split(const uint8_t* d, size_t n, int& canvasW, int& canvasH, std::vector<ApngFrame>& frames, bool* truncated) {
     static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
     frames.clear();
+    if (truncated) *truncated = false;
     if (n < 8 + 25 || std::memcmp(d, sig, 8) != 0) return false;
     struct Chunk { const uint8_t* type; const uint8_t* data; uint32_t len; };
     std::vector<Chunk> chunks;
@@ -598,9 +642,11 @@ bool apng_split(const uint8_t* d, size_t n, int& canvasW, int& canvasH, std::vec
         const Chunk& c = chunks[i];
         if (is(c, "IDAT") || is(c, "fdAT")) { seenData = true; continue; }
         if (seenData || is(c, "acTL") || is(c, "fcTL") || is(c, "IEND")) continue;
-        // (copied into every frame: an ancillary chunk too big for that, text or metadata, is left out)
+        // (copied into every frame, so only what a frame needs to decode: critical chunks, transparency,
+        // gamma, chromaticity, colour space, an ICC profile; anything over 64 KB, or text and metadata, stays out)
         bool critical = !(c.type[0] & 0x20);
-        if (!critical && c.len > (1u << 16) && !is(c, "iCCP")) continue;
+        bool needed = critical || is(c, "tRNS") || is(c, "gAMA") || is(c, "cHRM") || is(c, "sRGB") || is(c, "iCCP");
+        if (!needed || c.len > (1u << 16)) continue;
         put_chunk(shared, std::string((const char*)c.type, 4).c_str(), c.data, c.len);
         if (shared.size() > (4u << 20)) return false;
     }
@@ -641,7 +687,11 @@ bool apng_split(const uint8_t* d, size_t n, int& canvasW, int& canvasH, std::vec
             f.over = blend == 1;
             if (!size_ok(f.w, f.h) || f.x < 0 || f.y < 0 || (long long)f.x + f.w > canvasW || (long long)f.y + f.h > canvasH)
                 return false;
-            if (frames.size() >= kMaxFrames) break;
+            // (more frames than the caps allow: the first ones stand, and the caller is told)
+            if (frames.size() >= kMaxFrames || (frames.size() + 1) * (shared.size() + 64) > kMaxFrameBytes) {
+                if (truncated) *truncated = true;
+                break;
+            }
             if (frames.empty() && f.dispose == AnimFrame::Restore) f.dispose = AnimFrame::Clear;
             frames.push_back(f);
             cur = &frames.back();

@@ -15,6 +15,7 @@
 #include "playlist.h"
 #include "imageedit.h"
 #include "theme.h"
+#include "scale.h"
 #include "settings.h"
 #include "ini.h"
 #include "acc.h"
@@ -61,6 +62,9 @@ ULONGLONG s_lastOpen = 0;                   // when a file was last opened by it
 const UINT_PTR TIMER_POSITION = 1, TIMER_SKIP = 2, TIMER_HIDE_BAR = 3, TIMER_SPECTRUM = 4, TIMER_LEVEL = 5, TIMER_SUBS = 6, TIMER_ANIM = 7;
 const UINT_PTR TIMER_KEEP = 8;              // the queues kept a moment after a change
 const UINT kKeepDelayMs = 1000;
+const UINT_PTR TIMER_HINT = 11;             // a note in the message area ("Resumed at") taken away
+const UINT kHintMs = 4000;
+const UINT kKeepPlaceMs = 30000;            // a long item's place kept this often while it plays
 const UINT_PTR TIMER_DRAG_TAB = 9;          // rows dragged held over a tab: it's shown
 const UINT_PTR TIMER_DRAG_SCROLL = 10;      // rows dragged near the list's top or bottom: it scrolls
 const UINT kDragTabMs = 600, kDragScrollMs = 50;
@@ -142,6 +146,7 @@ struct Player {
     HIMAGELIST rowHeight = nullptr; // (sets the queue's row height)
     unsigned themeSeen = 0;
     std::wstring message;           // why the current entry doesn't play
+    std::wstring note;              // a note shown after the bar's text a while ("Resumed at ...": not an error)
     int failsInRow = 0;
     unsigned streamRetry = 0;       // the stream (entry id) opened again after it failed
     HWND lastFocus = nullptr;
@@ -197,6 +202,14 @@ struct Player {
     double gainDb = 0;              // the current track's
     unsigned levelWait = 0;         // the entry whose start waits for its loudness (not loud, then soft)
     std::map<std::wstring, double> loud;    // measured: path -> LUFS (not finite: couldn't)
+    // resume: the places of long items (resume.ini), loaded at the first use; the playing
+    // entry's file as it was when opened (size, last write): its place is kept under these
+    std::vector<FileMemo> resume;
+    bool resumeLoaded = false;
+    unsigned resumeFor = 0;         // the entry (QueueEntry::id) the three below are of; 0: none
+    unsigned long long resumeSize = 0;
+    long long resumeWritten = 0;
+    ULONGLONG resumeAt = 0;         // when the place was last kept (while playing)
     // the visualization (sound): the spectrogram (drawn here) or one of visual.cpp's
     int visStyle = VIS_SPECTROGRAM;
     bool visCycle = false;          // another one with each track
@@ -451,6 +464,7 @@ std::wstring state_text(Player& p) {
         s += L" \x00B7 " + fmt_duration(p.mp->position()) + L" / " + fmt_duration(p.mp->duration());
     else if (stream_current(p) && (st == State::Playing || st == State::Paused))
         s += L" \x00B7 " + fmt_duration(p.mp->position()) + L" (stream)";
+    if (!p.note.empty()) s += L" \x00B7 " + p.note;
     return s;
 }
 
@@ -829,6 +843,84 @@ void show_image(Player& p, int i, bool play) {
 
 void keep_soon(Player& p);
 
+// ------------------------------------------------------------------
+// resume: a long item's place kept per file (resume.ini in the player's folder)
+// ------------------------------------------------------------------
+// a file of the player's folder (the settings file's folder: tests have theirs)
+std::wstring data_file(const wchar_t* name) {
+    std::wstring ini = settings_file_path();
+    size_t slash = ini.find_last_of(L"\\/");
+    if (ini.empty() || slash == std::wstring::npos) return {};
+    std::wstring dir = ini.substr(0, slash) + L"\\Player";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L'\\' + name;
+}
+
+void resume_load(Player& p) {
+    if (p.resumeLoaded) return;
+    p.resumeLoaded = true;
+    std::string raw;
+    std::wstring file = data_file(L"resume.ini");
+    if (!file.empty() && media_read_file(file, raw, (size_t)4 << 20)) p.resume = memo_parse(ini_decode(raw), L"resume");
+}
+
+void resume_write(Player& p, bool sync) {
+    std::wstring file = data_file(L"resume.ini");
+    if (file.empty()) return;
+    std::wstring text = memo_serialize(p.resume, L"resume");
+    if (sync) media_write_now(file, text, false, 2000);
+    else media_write_later(file, std::move(text), false);
+}
+
+// the playing long item's place kept (or forgotten at its end), when that changed
+void resume_save(Player& p, bool sync) {
+    if (!p.q || !p.mp) return;
+    int i = p.q->current();
+    if (i < 0 || image_entry(p, i) || p.resumeFor != p.q->at(i).id || p.mp->duration() <= 0) return;
+    resume_load(p);
+    const QueueEntry& e = p.q->at(i);
+    long long pos = p.mp->position(), dur = p.mp->duration();
+    bool changed = false;
+    const bool live = p.mp->state() == State::Playing || p.mp->state() == State::Paused;
+    if (resume_near_end(pos, dur) || (live && pos < 30LL * 10000000LL)) {
+        // (back at the start: a place kept that a stop under 30 s would only keep again is dropped)
+        changed = memo_forget(p.resume, e.path);
+    } else if (resume_keep(pos, dur)) {
+        memo_put(p.resume, FileMemo{ e.path, p.resumeSize, p.resumeWritten, pos, media_now_stamp() }, kResumeMax);
+        changed = true;
+    }
+    if (changed) resume_write(p, sync);
+}
+
+// where a file starts: the place kept less a little (0: from its start). Also the file's size
+// and last write, which its place is kept under
+long long resume_place(Player& p, const QueueEntry& e) {
+    p.resumeFor = 0;
+    if (media_url(e.path)) return 0;
+    resume_load(p);
+    if (!memo_known(p.resume, e.path)) return 0;
+    unsigned long long size = 0;
+    long long written = 0;
+    if (!media_file_stamp(e.path, size, written)) return 0;
+    p.resumeFor = e.id;
+    p.resumeSize = size;
+    p.resumeWritten = written;
+    const FileMemo* m = memo_find(p.resume, e.path, size, written);   // (a file changed since: from the start)
+    return m ? resume_start(m->value) : 0;
+}
+
+// a long item opened: its size and last write, for its place to be kept under
+void resume_track(Player& p, const QueueEntry& e) {
+    if (p.resumeFor == e.id || media_url(e.path) || !resume_eligible(p.mp->duration())) return;
+    if (media_file_stamp(e.path, p.resumeSize, p.resumeWritten)) p.resumeFor = e.id;
+}
+
+// a note in the message area for a while: not an error, so it isn't taken for one
+void show_note(Player& p, const std::wstring& text) {
+    p.note = text;
+    if (p.wnd) SetTimer(p.wnd, TIMER_HINT, kHintMs, nullptr);
+}
+
 // the list's row i in view, when the list shows the queue playing
 void show_row(Player& p, int i) {
     if (shown_plays(p) && i >= 0) ListView_EnsureVisible(p.list, i, FALSE);
@@ -840,8 +932,10 @@ void play_index(Player& p, int i, bool play) {
     KillTimer(p.wnd, TIMER_LEVEL);
     p.levelWait = 0;
     p.streamRetry = 0;
+    resume_save(p, false);                  // (the one left: its place)
     p.q->set_current(i);
     p.message.clear();
+    p.note.clear();
     spectrum_reset(p);
     keep_soon(p);
     if (p.q->current() < 0) {
@@ -860,7 +954,8 @@ void play_index(Player& p, int i, bool play) {
         // not measured yet (the first track, one jumped to): its start waits for that a
         // moment, rather than its volume changing once it's playing
         bool wait = play && p.level && decodable(e.path) && !loudness_of(p, e.path);
-        p.mp->open(e.path, play && !wait);
+        long long at = resume_place(p, e);          // (a long item: where it was left)
+        p.mp->open(e.path, play && !wait, at);
         // (after the open: Media Foundation is loaded then, the measuring needs it; the
         // volume takes effect as the playback starts)
         level_track(p, i);
@@ -870,6 +965,7 @@ void play_index(Player& p, int i, bool play) {
             SetTimer(p.wnd, TIMER_LEVEL, 1500, nullptr);
         }
         if (p.mp->state() == State::Failed) on_failed(p);
+        else if (at > 0) show_note(p, L"Resumed at " + fmt_duration(at));
         show_row(p, i);
     }
     refresh_all(p);
@@ -883,7 +979,9 @@ void stop_playback(Player& p) {
     p.streamRetry = 0;
     p.failsInRow = 0;
     p.message.clear();
+    p.note.clear();
     spectrum_reset(p);
+    resume_save(p, false);                  // (the place of a long item, before it's closed)
     p.mp->close();
     p.slideshow = false;
     image_forget(p);
@@ -1437,21 +1535,27 @@ void end_rename(Player& p, bool take) {
 // ------------------------------------------------------------------
 // the queues kept as they were left (in a folder next to the settings file; tests: theirs)
 // ------------------------------------------------------------------
-std::wstring queues_file() {
-    std::wstring ini = settings_file_path();
-    size_t slash = ini.find_last_of(L"\\/");
-    if (ini.empty() || slash == std::wstring::npos) return {};
-    std::wstring dir = ini.substr(0, slash) + L"\\Player";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir + L"\\queues.ini";
-}
+std::wstring queues_file() { return data_file(L"queues.ini"); }
 
 void keep_soon(Player& p) { if (p.wnd) SetTimer(p.wnd, TIMER_KEEP, kKeepDelayMs, nullptr); }
 
-bool keep_now(Player& p) {
+// a long item playing: its place kept now and then (the keep writes it with the queues)
+void keep_place(Player& p) {
+    ULONGLONG now = GetTickCount64();
+    if (now - p.resumeAt < kKeepPlaceMs || image_current(p) || !p.mp->will_play()) return;
+    p.resumeAt = now;
+    keep_soon(p);
+}
+
+// the queues as they are now, and a long item's place: the snapshot taken here, written by the
+// background writer (sync: at the session's end or the player's close, the writes waited for
+// and this one written before returning)
+bool keep_now(Player& p, bool sync = false) {
     if (p.wnd) KillTimer(p.wnd, TIMER_KEEP);
     std::wstring file = queues_file();
     if (file.empty() || p.tabs.empty()) return false;
+    if (sync) media_writes_wait(2000);
+    resume_save(p, sync);
     PlayerSession s;
     // (temporary tabs aren't kept: the one shown then, the kept one before it)
     for (size_t i = 0; i < p.tabs.size(); ++i) {
@@ -1471,24 +1575,14 @@ bool keep_now(Player& p) {
         s.queues.back().name = L"Queue 1";
         s.queues.back().current = -1;
     }
+    // (written beside, flushed, then moved over, the one before kept as .bak: a power cut
+    // can't leave an empty file)
     std::wstring text = player_session_serialize(s);
-    // (UTF-16 with its BOM, as the settings file; written beside, then moved over)
-    std::wstring tmp = file + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD put = 0, size = (DWORD)(text.size() * sizeof(wchar_t));
-    bool ok = WriteFile(h, "\xFF\xFE", 2, &put, nullptr) && put == 2 && WriteFile(h, text.data(), size, &put, nullptr) && put == size;
-    // on the disk before it replaces the old one (a power cut could leave an empty file),
-    // and the one before kept as .bak
-    if (ok) ok = FlushFileBuffers(h) != 0;
-    CloseHandle(h);
-    if (ok) {
-        std::wstring bak = file + L".bak";
-        ok = ReplaceFileW(file.c_str(), tmp.c_str(), bak.c_str(), REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) ||
-             MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!sync) {
+        media_write_later(file, std::move(text), true);
+        return true;
     }
-    if (!ok) DeleteFileW(tmp.c_str());
-    return ok;
+    return media_write_now(file, text, true, 2000);
 }
 
 static bool read_session(const std::wstring& file, PlayerSession& s) {
@@ -1700,6 +1794,7 @@ void on_note(Player& p, LPARAM lp) {
             if (i >= 0) {
                 QueueEntry& e = p.q->at(i);
                 if (p.mp->duration() > 0) e.duration = p.mp->duration();
+                resume_track(p, e);
                 if (!p.mp->title().empty()) e.title = p.mp->title();
                 e.failed = false;
                 if (shown_plays(p)) ListView_RedrawItems(p.list, i, i);
@@ -1737,15 +1832,14 @@ void on_note(Player& p, LPARAM lp) {
 }
 
 // ------------------------------------------------------------------
-// the queue entries' tags (title, duration), read on a thread of the player's own: the
-// app's worker pool stops with the main window
+// the queue entries' tags (title, duration), read on the player's pool (one job a file)
 // ------------------------------------------------------------------
 struct TagJob { unsigned id; std::wstring path; };
 struct TagInfo { unsigned id; std::wstring title; long long duration = -1; };
 std::mutex s_tagMx;
 std::deque<TagJob> s_tagJobs;
 std::vector<TagInfo> s_tagDone;     // read, not yet shown: one message for them all (a folder of
-bool s_tagBusy = false;             // thousands mustn't fill the queue the playback's notes use)
+                                    // thousands mustn't fill the queue the playback's notes use)
 // the titles playlists gave their entries (a stream's name; a file's when it has no title tag)
 std::mutex s_listMx;
 std::map<std::wstring, std::wstring> s_listTitles;
@@ -1778,34 +1872,32 @@ void read_tags(const std::wstring& path, std::wstring& title, long long& duratio
     ps->Release();
 }
 
-void tag_thread() {
-    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    for (;;) {
-        TagJob job;
-        {
-            std::lock_guard<std::mutex> lk(s_tagMx);
-            if (s_tagJobs.empty()) { s_tagBusy = false; break; }
-            job = std::move(s_tagJobs.front());
-            s_tagJobs.pop_front();
-        }
-        TagInfo info{ job.id, {}, -1 };
-        read_tags(job.path, info.title, info.duration);
-        if (info.title.empty()) info.title = list_title(job.path);
+// one queued file's tags: the job takes the first queued (a cancelled one drops its result)
+void tag_read_one(const std::atomic<bool>& cancelled) {
+    TagJob job;
+    {
         std::lock_guard<std::mutex> lk(s_tagMx);
-        s_tagDone.push_back(std::move(info));
-        if (s_tagDone.size() == 1 && !PostMessageW(s_msg, WM_QUEUE_INFO, 0, 0)) s_tagDone.clear();
+        if (s_tagJobs.empty()) return;
+        job = std::move(s_tagJobs.front());
+        s_tagJobs.pop_front();
     }
-    if (SUCCEEDED(co)) CoUninitialize();
+    if (cancelled) return;
+    TagInfo info{ job.id, {}, -1 };
+    read_tags(job.path, info.title, info.duration);
+    if (info.title.empty()) info.title = list_title(job.path);
+    if (cancelled) return;
+    std::lock_guard<std::mutex> lk(s_tagMx);
+    s_tagDone.push_back(std::move(info));
+    if (s_tagDone.size() == 1 && !PostMessageW(s_msg, WM_QUEUE_INFO, 0, 0)) s_tagDone.clear();
 }
 
 void tags_read(PlayQueue& q, int from, int count) {
     std::lock_guard<std::mutex> lk(s_tagMx);
     for (int i = from; i < q.size() && i - from < count; ++i)
-        if (!image_file(q.at(i).path)) s_tagJobs.push_back({ q.at(i).id, q.at(i).path });   // (pictures: no tags read)
-    if (!s_tagBusy && !s_tagJobs.empty()) {
-        s_tagBusy = true;
-        std::thread(tag_thread).detach();
-    }
+        if (!image_file(q.at(i).path)) {    // (pictures: no tags read)
+            s_tagJobs.push_back({ q.at(i).id, q.at(i).path });
+            media_pool().submit(tag_read_one, PoolLane::Low);      // (a folder's backlog: never ahead of the playing track)
+        }
 }
 
 void tags_forget() {
@@ -3980,7 +4072,7 @@ void on_create(Player& p, HWND hwnd) {
 
 void on_destroy(Player& p) {
     end_rename(p, true);
-    keep_now(p);                            // (the queues as they are now, for next time)
+    keep_now(p, true);                      // (the queues and the place as they are now, for next time: written now)
     p.vis.destroy();
     KillTimer(p.wnd, TIMER_KEEP);
     KillTimer(p.wnd, TIMER_POSITION);
@@ -3990,6 +4082,11 @@ void on_destroy(Player& p) {
     if (p.subWnd) { DestroyWindow(p.subWnd); p.subWnd = nullptr; }
     save_place(p);
     tags_forget();
+    // the pool's jobs: queued ones dropped, the running given a moment (their results are
+    // dropped, or posted before the drains below take them)
+    loudness_cancel();
+    media_pool().shutdown(2000);
+    media_writes_wait(2000);                // (a loudness or session write still queued: written before exit)
     p.mp->close();
     // notes still on their way to the window hold references: let them go
     MSG m;
@@ -4318,7 +4415,8 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetBkColor((HDC)wp, pal().content);
             return (LRESULT)p.editBrush;
         case WM_TIMER:
-            if (wp == TIMER_POSITION) { slide_tick(p); refresh_bar(p); }
+            if (wp == TIMER_POSITION) { slide_tick(p); refresh_bar(p); keep_place(p); }
+            else if (wp == TIMER_HINT) { KillTimer(hwnd, TIMER_HINT); if (!p.note.empty()) { p.note.clear(); refresh_bar(p); } }
             else if (wp == TIMER_SPECTRUM) spectrum_tick(p);
             else if (wp == TIMER_LEVEL) level_start(p);
             else if (wp == TIMER_SUBS) subs_tick(p);
@@ -4466,10 +4564,7 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int x = pt.x - p.splitGrab;
                 if (x == p.splitX) return 0;
                 int qpx = rc.right - x - px(4);
-                int w96 = MulDiv(qpx, 96, p.dpi);
-                while (px(w96) < qpx) ++w96;
-                while (w96 > 0 && px(w96 - 1) >= qpx) --w96;
-                w96 = std::clamp(w96, 180, 900);
+                int w96 = std::clamp(scale_unscaled(qpx, p.dpi), 180, 900);
                 if (w96 == p.queueW96) return 0;
                 p.queueW96 = w96;
                 layout(p);
@@ -4555,10 +4650,10 @@ LRESULT CALLBACK player_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_QUERYENDSESSION:
-            keep_now(p);
+            keep_now(p, true);
             return TRUE;
         case WM_ENDSESSION:
-            if (wp) { save_place(p); keep_now(p); settings_save_all(); }
+            if (wp) { save_place(p); keep_now(p, true); settings_save_all(); }
             return 0;
         case WM_CLOSE:
             // (sent while the playback closes, which answers sent messages: once that's done)
@@ -4584,6 +4679,7 @@ bool create_player(bool activate) {
     Player& p = *s_p;
     p.volume = std::clamp(settings_pref(L"playerVolume", 80), 0, 100);
     p.muted = settings_pref(L"playerMuted", 0) != 0;
+    loudness_keep_in(data_file(L"loudness.ini"));   // (the levels kept from the last sessions)
     restore_queues(p);                      // (shuffle and repeat as the settings have them)
     p.queueShown = settings_pref(L"playerQueue", 1) != 0;
     p.queueW96 = std::clamp(settings_pref(L"playerQueueWidth", 300), 180, 900);   // (180: the least layout shows)
@@ -4620,6 +4716,19 @@ bool create_player(bool activate) {
 }
 
 } // namespace
+
+// the player's pool (four threads, for the process: never destroyed, its threads may outlive
+// the statics). Each thread has COM initialized (the tags, the info, the WIC decoder)
+namespace {
+thread_local bool t_comInit = false;
+void pool_thread_start() { t_comInit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)); }
+void pool_thread_end() { if (t_comInit) CoUninitialize(); }
+} // namespace
+
+WorkPool& media_pool() {
+    static WorkPool* pool = new WorkPool(4, pool_thread_start, pool_thread_end);
+    return *pool;
+}
 
 // ------------------------------------------------------------------
 // public

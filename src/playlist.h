@@ -133,3 +133,38 @@ struct PlayerSession {
 };
 std::wstring player_session_serialize(const PlayerSession& s);
 PlayerSession player_session_parse(const std::wstring& text);
+
+// ------------------------------------------------------------------
+// a value remembered per file, by its path, size and last write (the places of long items,
+// the loudness kept): the newest `cap` kept, the rest dropped
+// ------------------------------------------------------------------
+struct FileMemo {
+    std::wstring path;
+    unsigned long long size = 0;    // bytes
+    long long written = 0;          // last write (FILETIME: 100-ns units since 1601)
+    long long value = 0;            // what is remembered, in the caller's units
+    long long saved = 0;            // when (FILETIME): the oldest go first
+};
+// [section] with an entry a line: saved, value, size, written, path (tab apart)
+std::wstring memo_serialize(const std::vector<FileMemo>& v, const wchar_t* section);
+std::vector<FileMemo> memo_parse(const std::wstring& text, const wchar_t* section);
+// the entry for e.path replaced (or added); past `cap`, the oldest by `saved` go
+void memo_put(std::vector<FileMemo>& v, FileMemo e, size_t cap);
+bool memo_known(const std::vector<FileMemo>& v, const std::wstring& path);     // (any size or time)
+// the entry for this file as it is now (same path, size and last write); null: none
+const FileMemo* memo_find(const std::vector<FileMemo>& v, const std::wstring& path, unsigned long long size, long long written);
+bool memo_forget(std::vector<FileMemo>& v, const std::wstring& path);          // true: one dropped
+
+// ------------------------------------------------------------------
+// resume: a long item (an audiobook, a podcast, a film) starts where it was left (the
+// places kept in resume.ini; values in 100-ns units)
+// ------------------------------------------------------------------
+const long long kResumeMinDur = 6000000000LL;   // 10 min: the items resumed
+const size_t kResumeMax = 200;                  // the places kept
+bool resume_eligible(long long duration);
+// worth keeping: a long item, 30 s in, not near its end
+bool resume_keep(long long pos, long long dur);
+// within the last max(2 %, 60 s) of it: the place is forgotten (the item is done)
+bool resume_near_end(long long pos, long long dur);
+// a little before the place kept (0: from the start)
+long long resume_start(long long pos);

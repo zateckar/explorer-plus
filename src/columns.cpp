@@ -1,4 +1,5 @@
 #include "columns.h"
+#include "scale.h"
 #include "settings.h"
 #include "enumerate.h"
 #include "navigation.h"
@@ -371,19 +372,13 @@ int columns_compare_extra(const Item* a, const Item* b) {
 
 // the shown set in display order with the current widths
 // widths are kept at 96 dpi and 100% text size; on screen they grow with both
-// (the smallest width that shows at least px: not every px has a 96-dpi width of its own, and
-// a column sized to fit its text must not come back a pixel short, the text cut by "...")
-static int width96_of(int px) {
-    int w = std::max(1, MulDiv(px, 96 * 100, theme_dpi() * text_scale()));
-    while (SC(w) < px) ++w;
-    while (w > 1 && SC(w - 1) >= px) --w;
-    return w;
-}
+// (scale.h: the smallest width that shows at least px; a column sized to fit its text must not
+// come back a pixel short, the text cut by "...")
 
 // a column's width in 96-dpi units, read back from the header: the stored width while the
 // header still shows it (px -> 96 dpi -> px rounds, and at many DPI / text sizes a width
 // that went through it comes back 1 px off: every save crept the untouched columns)
-static int width96_kept(int px, int was96) { return SC(was96) == px ? was96 : width96_of(px); }
+static int width96_kept(int px, int was96) { return scale_kept(px, was96, theme_dpi(), text_scale()); }
 
 void columns_rescale() {
     for (int i = 0; i < (int)g_pane->columns.size(); ++i) ListView_SetColumnWidth(g_pane->list, i, SC(g_pane->columns[i].width96));
@@ -470,7 +465,11 @@ bool columns_can_move(int subItem, int toOrder) {
 void columns_widths_changed() {
     for (int i = 0; i < (int)g_pane->columns.size(); ++i) {
         int w = ListView_GetColumnWidth(g_pane->list, i);
-        if (w > 0) g_pane->columns[i].width96 = width96_kept(w, g_pane->columns[i].width96);
+        if (w <= 0) continue;
+        g_pane->columns[i].width96 = width96_kept(w, g_pane->columns[i].width96);
+        // a width no stored value shows (at some DPI / text sizes the steps are 2 px): the
+        // nearest one that is, here as in the other list and after a restart
+        if (SC(g_pane->columns[i].width96) != w) ListView_SetColumnWidth(g_pane->list, i, SC(g_pane->columns[i].width96));
     }
     save_current();
 }
