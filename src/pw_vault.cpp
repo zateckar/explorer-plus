@@ -104,8 +104,13 @@ Result from_error(kdbx::Error e) {
                                           L"KDBX 4 (KeePassXC: Database settings > Security > Encryption, format KDBX 4; KeePass: "
                                           L"Database settings > Security, key derivation Argon2).");
         case kdbx::Error::Unsupported:
-            return fail(Status::Rejected, L"This KeePass database uses a cipher or setting Explorer Plus can't open (Twofish, say). In "
-                                          L"KeePassXC or KeePass, set its encryption to AES-256 or ChaCha20.");
+            return fail(Status::Rejected, L"This KeePass database uses a cipher or key derivation Explorer Plus can't open (Twofish, say). "
+                                          L"In KeePassXC or KeePass, set its encryption to AES-256 or ChaCha20, and its key derivation "
+                                          L"to Argon2 or AES-KDF.");
+        case kdbx::Error::KeyDerivation:
+            return fail(Status::Rejected, L"This KeePass database's key derivation settings are more than Explorer Plus can use (or the "
+                                          L"memory for them isn't free): Argon2 up to 2 GB of memory and 64 threads, AES-KDF up to "
+                                          L"a billion rounds. In KeePassXC or KeePass, lower them (Database settings > Security).");
         case kdbx::Error::Damaged: break;
     }
     return fail(Status::Fatal, L"The database is damaged, or isn't all there yet (still being synced?).");
@@ -755,7 +760,15 @@ void merge(kdbx::Database& into, const kdbx::Database& from) {
     int maxHist = history_max(into.meta());
     auto root = [&]() -> Node& { return into.root_group(); };
 
-    // groups `from` has that `into` hasn't (empty: their entries come next); newer names and settings
+    // what `into` deleted, and when
+    std::map<std::string, uint64_t> deleted;
+    for (auto& d : into.xml.need("Root").need("DeletedObjects").children) {
+        uint8_t u[16];
+        if (kdbx::uuid_bytes(d.child_text("UUID"), u)) deleted[crypto::hex(u, 16)] = kdbx::time_to_filetime(d.child_text("DeletionTime"));
+    }
+
+    // groups `from` has that `into` hasn't (empty: their entries come next), unless `into` deleted
+    // them after their last change; newer names and settings
     std::function<void(const Node&)> groups = [&](const Node& gb) {
         std::string pid = uuid_hex(gb);
         for (auto& cg : gb.children) {
@@ -763,6 +776,8 @@ void merge(kdbx::Database& into, const kdbx::Database& from) {
             std::string id = uuid_hex(cg);
             Node* ga = find_group(root(), id);
             if (!ga) {
+                auto d = deleted.find(id);
+                if (d != deleted.end() && d->second >= mod_time(cg)) continue;      // (and what's in it)
                 Node copy = cg;
                 strip(copy, "Entry");
                 strip(copy, "Group");
@@ -781,31 +796,51 @@ void merge(kdbx::Database& into, const kdbx::Database& from) {
     };
     groups(*rb);
 
-    // the Recycle Bin: `from`'s when `into` has none (it was made there, by a deletion)
+    // the Recycle Bin: `from`'s when `into` has none (it was made there, by a deletion). Both made
+    // one (deletions on two devices at once): theirs goes into ours, so what's in it stays deleted.
+    std::string theirBin, ourBin, theirId;
     if (const Node* fm = from.xml.child("Meta")) {
-        auto bin_of = [&](const std::string& text) -> Node* {
+        auto bin_id = [&](const std::string& text) -> std::string {
             uint8_t u[16];
-            if (!kdbx::uuid_bytes(text, u)) return nullptr;
+            if (!kdbx::uuid_bytes(text, u)) return {};
             std::string id = crypto::hex(u, 16);
-            return is_zero_uuid(id) ? nullptr : find_group(root(), id);
+            return is_zero_uuid(id) || !find_group(root(), id) ? std::string() : id;
         };
         std::string theirs = fm->child_text("RecycleBinUUID");
-        if (!bin_of(into.meta().child_text("RecycleBinUUID")) && bin_of(theirs)) {
+        uint8_t tu8[16];
+        if (kdbx::uuid_bytes(theirs, tu8) && !is_zero_uuid(crypto::hex(tu8, 16))) theirId = crypto::hex(tu8, 16);
+        theirBin = bin_id(theirs);
+        ourBin = bin_id(into.meta().child_text("RecycleBinUUID"));
+        if (ourBin.empty() && !theirBin.empty()) {
             into.meta().need("RecycleBinUUID").text = theirs;
             into.meta().need("RecycleBinChanged").text = fm->child_text("RecycleBinChanged");
+            ourBin = theirBin;
+        } else if (!ourBin.empty() && !theirBin.empty() && ourBin != theirBin && !find_group(*find_group(root(), ourBin), theirBin)) {
+            Node* parent = group_parent(root(), theirBin);
+            size_t i = 0;
+            while (parent && i < parent->children.size() &&
+                   !(parent->children[i].name == "Group" && uuid_hex(parent->children[i]) == theirBin)) ++i;
+            if (parent && i < parent->children.size()) {
+                Node theirsNode = std::move(parent->children[i]);
+                parent->children.erase(parent->children.begin() + (ptrdiff_t)i);
+                Node* ours = find_group(root(), ourBin);
+                for (auto& c : theirsNode.children)
+                    if (c.name == "Entry" || c.name == "Group") ours->children.push_back(std::move(c));
+                // (gone for good: a later merge with that device's file doesn't bring it back)
+                Node d;
+                d.name = "DeletedObject";
+                d.add("UUID", theirsNode.child_text("UUID"));
+                d.add("DeletionTime", kdbx::now_time());
+                into.xml.need("Root").need("DeletedObjects").children.push_back(std::move(d));
+            }
         }
-    }
-
-    // what `into` deleted, and when
-    std::map<std::string, uint64_t> deleted;
-    for (auto& d : into.xml.need("Root").need("DeletedObjects").children) {
-        uint8_t u[16];
-        if (kdbx::uuid_bytes(d.child_text("UUID"), u)) deleted[crypto::hex(u, 16)] = kdbx::time_to_filetime(d.child_text("DeletionTime"));
     }
 
     std::vector<std::pair<const Node*, std::string>> entries;
     collect_entries(*rb, entries);
-    for (auto& [eb, gid] : entries) {
+    for (auto& [eb, from_gid] : entries) {
+        // (what was in their Recycle Bin is in ours)
+        const std::string& gid = !theirId.empty() && !ourBin.empty() && from_gid == theirId ? ourBin : from_gid;
         std::string id = uuid_hex(*eb);
         if (id.empty()) continue;
         Node imported = *eb;
@@ -835,13 +870,17 @@ void merge(kdbx::Database& into, const kdbx::Database& from) {
         uint64_t la = time_of(ea, "LocationChanged"), lb = time_of(*eb, "LocationChanged");
         std::string here = uuid_hex(*at.parent);
         std::string movedAt = eb->child("Times") ? eb->child("Times")->child_text("LocationChanged") : "";
+        std::string stayedAt = ea.child("Times") ? ea.child("Times")->child_text("LocationChanged") : "";
         ea = std::move(merged);
-        // moved to another group: the later move counts
+        // moved to another group: the later move counts; the entry says when it got where it is
         if (lb > la && gid != here && find_group(root(), gid)) {
             Node moving = std::move(at.node());
             at.parent->children.erase(at.parent->children.begin() + (ptrdiff_t)at.index);
             moving.need("Times").need("LocationChanged").text = movedAt;
             find_group(root(), gid)->children.push_back(std::move(moving));
+        } else if (!stayedAt.empty()) {
+            // (their later move went to the same group: that time; else ours)
+            ea.need("Times").need("LocationChanged").text = lb > la && gid == here && !movedAt.empty() ? movedAt : stayedAt;
         }
     }
 
@@ -903,6 +942,7 @@ void Vault::close() {
     m_composite = crypto::Key{};
     m_open = false;
     m_since.clear();
+    m_unmerged.clear();
 }
 
 const Entry* Vault::find(const std::string& id) const {
@@ -927,15 +967,24 @@ Result Vault::load(const crypto::Key& composite) {
     crypto::wipe(raw.data(), raw.size());
     if (e != kdbx::Error::None) return from_error(e);
     prepare(db);
-    // what a sync conflict left: merged in, then gone
+    // what a sync conflict left: merged in, then gone. A copy under another master password stays
+    // (unmerged() lists it; merge_copy() takes it with its own password), and isn't tried again
+    // until it changes: each try is a key derivation. A damaged one may still be syncing: next time.
+    if (!crypto::equal(composite.data(), m_composite.data(), 32)) m_unmerged.clear();
     std::vector<std::wstring> merged;
-    for (auto& copy : conflict_copies(m_path)) {
+    for (auto& copy : pending_copies()) {
         Bytes b;
         kdbx::Database other;
         kdbx::KeyCache c;                   // (its own key derivation: another salt)
-        if (read_file(copy, b) && kdbx::read(b, composite, other, &c) == kdbx::Error::None) {
+        kdbx::Error ce = read_file(copy, b) ? kdbx::read(b, composite, other, &c) : kdbx::Error::Damaged;
+        crypto::wipe(b.data(), b.size());
+        if (ce == kdbx::Error::None) {
             merge(db, other);
             merged.push_back(copy);
+        } else if (ce != kdbx::Error::Damaged) {
+            uint64_t s = 0, t = 0;
+            stamp_of(copy, s, t);
+            m_unmerged[copy] = { s, t };
         }
     }
     m_db = std::move(db);
@@ -951,6 +1000,44 @@ Result Vault::load(const crypto::Key& composite) {
     return {};
 }
 
+std::vector<std::wstring> Vault::pending_copies() const {
+    std::vector<std::wstring> out;
+    for (auto& c : conflict_copies(m_path)) {
+        auto it = m_unmerged.find(c);
+        uint64_t s = 0, t = 0;
+        if (it != m_unmerged.end() && stamp_of(c, s, t) && it->second == std::make_pair(s, t)) continue;
+        out.push_back(c);
+    }
+    return out;
+}
+
+std::vector<std::wstring> Vault::unmerged() const {
+    std::vector<std::wstring> out;
+    for (auto& [path, stamp] : m_unmerged) if (exists(path)) out.push_back(path);
+    return out;
+}
+
+Result Vault::merge_copy(const std::wstring& copy, const crypto::Key& composite) {
+    if (Result r = refresh(); !r.ok()) return r;
+    Bytes b;
+    if (!read_file(copy, b)) return fail(Status::NotFound, L"The copy isn't there any more: " + copy);
+    kdbx::Database other;
+    kdbx::KeyCache c;
+    kdbx::Error e = kdbx::read(b, composite, other, &c);
+    crypto::wipe(b.data(), b.size());
+    if (e != kdbx::Error::None) return from_error(e);
+    kdbx::Database was = m_db;
+    merge(m_db, other);
+    if (Result r = write(); !r.ok()) {
+        m_db = std::move(was);
+        return r;
+    }
+    DeleteFileW(copy.c_str());
+    m_unmerged.erase(copy);
+    rebuild();
+    return {};
+}
+
 Result Vault::write() {
     Bytes out;
     if (!kdbx::write(m_db, m_composite, out, &m_cache)) return fail(Status::Fatal, L"The database couldn't be encrypted.");
@@ -961,7 +1048,7 @@ Result Vault::write() {
 
 Result Vault::refresh() {
     if (!m_open) return fail(Status::Locked, L"The passwords aren't open.");
-    if (!changed_on_disk() && conflict_copies(m_path).empty()) return {};
+    if (!changed_on_disk() && pending_copies().empty()) return {};
     Result r = load(m_composite);
     if (r.st == Status::Locked)
         return fail(Status::Locked, L"The database's master password was changed (on another device). Open Passwords again and type the new one.");
@@ -969,6 +1056,8 @@ Result Vault::refresh() {
 }
 
 Result Vault::reload() { return refresh(); }
+
+bool Vault::stale() const { return m_open && (changed_on_disk() || !pending_copies().empty()); }
 
 Result Vault::move_to(const std::wstring& to) {
     if (!m_open) return fail(Status::Locked, L"The passwords aren't open.");
@@ -1112,6 +1201,7 @@ Result Vault::create(const std::wstring& path, synckeys::KeyStore& ks, const cry
 Result Vault::change_key(const crypto::Key& composite) {
     if (Result r = refresh(); !r.ok()) return r;
     crypto::Key old = m_composite;
+    kdbx::Database was = m_db;
     Bytes salt(32);
     crypto::random(salt.data(), salt.size());
     m_db.kdf.set(kdbx::VarDict::ByteArray, "S", salt);
@@ -1119,6 +1209,7 @@ Result Vault::change_key(const crypto::Key& composite) {
     m_composite = composite;
     if (Result r = write(); !r.ok()) {
         m_composite = old;
+        m_db = std::move(was);
         return r;
     }
     remember(true);
@@ -1151,6 +1242,7 @@ void Vault::rebuild() {
 
 Result Vault::save(Entry& e) {
     if (Result r = refresh(); !r.ok()) return r;
+    kdbx::Database was = m_db;              // (back to this when the file can't be written)
     Node& meta = m_db.meta();
     Node& root = m_db.root_group();
     uint64_t nowFt = now_filetime();
@@ -1181,7 +1273,11 @@ Result Vault::save(Entry& e) {
         set_history(n, versions, history_max(meta));
     }
     e.id = uuid_hex(at.node());
-    if (Result r = write(); !r.ok()) return r;
+    if (Result r = write(); !r.ok()) {
+        // the change isn't kept here either, so trying again writes it again
+        m_db = std::move(was);
+        return r;
+    }
     rebuild();
     // as saved: its times, its earlier passwords
     if (const Entry* now = find(e.id)) {
@@ -1193,6 +1289,7 @@ Result Vault::save(Entry& e) {
 
 Result Vault::remove(const std::string& id) {
     if (Result r = refresh(); !r.ok()) return r;
+    kdbx::Database was = m_db;
     Node& meta = m_db.meta();
     std::string now = kdbx::now_time();
     EntryAt at;
@@ -1242,7 +1339,10 @@ Result Vault::remove(const std::string& id) {
         d.add("DeletionTime", now);
         m_db.xml.need("Root").need("DeletedObjects").children.push_back(std::move(d));
     }
-    if (Result r = write(); !r.ok()) return r;
+    if (Result r = write(); !r.ok()) {
+        m_db = std::move(was);
+        return r;
+    }
     rebuild();
     return {};
 }

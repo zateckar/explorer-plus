@@ -17,7 +17,7 @@ namespace {
 
 enum { ID_ADD = 10, ID_EDIT, ID_DEL, ID_MORE, ID_CUSER, ID_CPASS, ID_CCODE, ID_SHOW, ID_GEN, ID_HISTORY, ID_SYNC, ID_REGISTER,
        ID_UNREGISTER, ID_SETTINGS, ID_DEVSETTINGS, ID_COPY };
-enum { IDM_PW_PASSKEYS = 1, IDM_PW_MOVE, IDM_PW_CHANGE, IDM_PW_OTHER, IDM_PW_SHOW };
+enum { IDM_PW_PASSKEYS = 1, IDM_PW_MOVE, IDM_PW_CHANGE, IDM_PW_OTHER, IDM_PW_SHOW, IDM_PW_MERGE };
 
 const wchar_t kTitle[] = L"Passwords";
 constexpr DWORD kClipboardSeconds = 30;
@@ -29,21 +29,28 @@ std::wstring lower(std::wstring s) {
 
 void warn(HWND owner, const std::wstring& text, const wchar_t* title = kTitle) { MessageBoxW(owner, text.c_str(), title, MB_OK | MB_ICONWARNING); }
 
-// a blocking job on a thread while the form stays painted (and deaf to input)
-void run_busy(Form& f, const std::function<void()>& job) {
-    std::atomic<bool> fin{ false };
-    HWND w = f.wnd;
+// A job that may take a while (a key derivation: a second or more) runs on a thread while the
+// windows stay painted and deaf to input. Meanwhile s_busy is set: the Passwords window's timer
+// leaves the vault alone (the job is using it).
+int s_busy = 0;
+
+void run_busy(Form* f, const std::function<void()>& job) {
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::thread t([&] {
         job();
-        fin = true;
-        PostMessageW(w, WM_NULL, 0, 0);
+        SetEvent(done);
     });
-    f.busy = true;
-    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-    bool quit = false;
+    ++s_busy;
+    if (f) f->busy = true;
+    ULONGLONG start = GetTickCount64();
+    bool waitCursor = false, quit = false;
     WPARAM code = 0;
-    while (!fin) {
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+    for (;;) {
+        if (MsgWaitForMultipleObjects(1, &done, FALSE, 50, QS_ALLINPUT) == WAIT_OBJECT_0) break;
+        if (!waitCursor && GetTickCount64() - start > 150) {
+            SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+            waitCursor = true;
+        }
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             if (m.message == WM_QUIT) { quit = true; code = m.wParam; continue; }
@@ -55,10 +62,13 @@ void run_busy(Form& f, const std::function<void()>& job) {
         }
     }
     t.join();
-    f.busy = false;
-    SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    CloseHandle(done);
+    --s_busy;
+    if (f) f->busy = false;
+    if (waitCursor) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     if (quit) PostQuitMessage((int)code);
 }
+void run_busy(Form& f, const std::function<void()>& job) { run_busy(&f, job); }
 
 // ------------------------------------------------------------------ the clipboard
 // a copied password or code is taken off the clipboard again after a while, unless something
@@ -224,7 +234,8 @@ bool entry_form(HWND owner, pw::Vault& v, pw::Entry e, std::string& savedId) {
         }
         if (e.title.empty()) e.title = e.username;
         if (e.title.empty()) { warn(f.wnd, L"Give it a name (or a website)."); return false; }
-        sync::Result r = v.save(e);
+        sync::Result r;
+        run_busy(f, [&] { r = v.save(e); });      // (another device's change may be read first: a key derivation)
         if (!r.ok()) { warn(f.wnd, r.message); return false; }
         savedId = e.id;
         saved = true;
@@ -368,6 +379,7 @@ std::wstring where_form(HWND owner, const std::wstring& now, Where why) {
         if (p.size() < 3 || PathIsRelativeW(p.c_str())) { warn(f.wnd, L"Choose a file (a full path)."); return false; }
         if (exists(p) && (GetFileAttributesW(p.c_str()) & FILE_ATTRIBUTE_DIRECTORY)) p += L"\\Passwords.kdbx";
         else if (lower(PathFindExtensionW(p.c_str())) != L".kdbx" && !exists(p)) p += L".kdbx";
+        if (why == Where::Move && lower(p) == lower(now)) return true;      // (where it is: nothing to move)
         if (why == Where::Move && exists(p)) { warn(f.wnd, p + L" is there already. Choose a new name."); return false; }
         bool keep = sync_in_sync_folder(p) || in_cloud_folder(p);
         if (!keep && (why == Where::Move || !exists(p)) &&
@@ -380,24 +392,34 @@ std::wstring where_form(HWND owner, const std::wstring& now, Where why) {
     return run_form(owner, f) == IDOK ? out : std::wstring();
 }
 
-enum class Ask { Open, New, Change };
+enum class Ask { Open, Copy, New, Change };
 
-// the master password (and key file) as a KeePass composite key; ID_MORE: "Another file..."; IDCANCEL
-int master_form(HWND owner, Ask why, const std::wstring& path, const std::wstring& problem, crypto::Key& key) {
+// The master password (and key file) as a KeePass composite key, handed to `attempt` while the
+// form stays open (busy: it's a key derivation). A wrong one (Locked) asks again in the same form;
+// New / Change show another problem and stay. IDOK: done (`result`: what `attempt` said; Open and
+// Copy close on other problems too); ID_MORE: "Another file..." (Open); IDCANCEL.
+using Attempt = std::function<sync::Result(const crypto::Key&)>;
+int master_form(HWND owner, Ask why, const std::wstring& path, const std::wstring& problem, const Attempt& attempt, sync::Result& result) {
     Form f;
     f.icon = IDI_APP;
     f.title = kTitle;
     f.width = 580;
-    FField p; p.key = L"pw"; p.label = why == Ask::Open ? L"Master password" : L"New master password"; p.kind = F_SECRET;
+    bool asks = why == Ask::Open || why == Ask::Copy;
+    FField p; p.key = L"pw"; p.label = asks ? L"Master password" : L"New master password"; p.kind = F_SECRET;
     FField c; c.key = L"again"; c.label = L"The same again"; c.kind = F_SECRET;
     FField k; k.key = L"keyfile"; k.label = L"Key file (optional)"; k.kind = F_FILE;
-    k.help = why == Ask::Open ? L"Only when the database was made with one." : L"A file that's needed besides the password. Leave it empty "
-                                                                               L"unless you know you want one.";
+    k.help = asks ? L"Only when the database was made with one." : L"A file that's needed besides the password. Leave it empty "
+                                                                   L"unless you know you want one.";
     if (why == Ask::Open) {
         f.heading = L"Type the master password";
         f.text = problem + L"\n\n" + path;
         f.fields = { p, k };
         f.buttons = { { ID_MORE, L"Another file...", true }, { IDOK, L"Open" }, { IDCANCEL, L"Cancel" } };
+    } else if (why == Ask::Copy) {
+        f.heading = L"Merge a conflicted copy";
+        f.text = problem + L"\n\n" + path;
+        f.fields = { p, k };
+        f.buttons = { { IDOK, L"Merge" }, { IDCANCEL, L"Cancel" } };
     } else {
         f.heading = why == Ask::New ? L"A master password for your passwords" : L"Change the master password";
         f.text = why == Ask::New
@@ -412,7 +434,7 @@ int master_form(HWND owner, Ask why, const std::wstring& path, const std::wstrin
         if (id != IDOK) return true;
         std::wstring pw = f.get(L"pw"), kf = f.get(L"keyfile");
         while (!kf.empty() && kf.back() == L' ') kf.pop_back();
-        if (why != Ask::Open) {
+        if (!asks) {
             if (pw != f.get(L"again")) { warn(f.wnd, L"The two passwords differ."); return false; }
             if (pw.empty() && kf.empty()) { warn(f.wnd, L"Choose a master password."); return false; }
             if (!pw.empty() && pw.size() < 8 &&
@@ -429,9 +451,23 @@ int master_form(HWND owner, Ask why, const std::wstring& path, const std::wstrin
             if (!ok) { warn(f.wnd, L"That isn't a key file: " + kf); return false; }
         }
         std::string u = sync::to_utf8(pw);
-        key = kdbx::composite_key(u, kf.empty() ? nullptr : &fileHash);
+        crypto::Key key = kdbx::composite_key(u, kf.empty() ? nullptr : &fileHash);
         crypto::wipe(u.data(), u.size());
-        return true;
+        crypto::wipe(pw.data(), pw.size() * sizeof(wchar_t));
+        run_busy(f, [&] { result = attempt(key); });
+        if (result.ok()) return true;
+        if (asks && result.st == sync::Status::Locked) {
+            // wrong: the same form again, with what's wrong
+            f.text = result.message + L"\n\n" + path;
+            f.set(L"pw", L"");
+            layout(f, true);
+            InvalidateRect(f.wnd, nullptr, TRUE);
+            if (FField* pf = f.field(L"pw")) SetFocus(pf->ctl);
+            return false;
+        }
+        if (asks) return true;
+        warn(f.wnd, result.message);
+        return false;
     };
     int b = run_form(owner, f);
     for (auto& fl : f.fields) if (!fl.value.empty()) crypto::wipe(fl.value.data(), fl.value.size() * sizeof(wchar_t));
@@ -449,7 +485,8 @@ bool open_vault(HWND owner, pw::Vault& v, synckeys::KeyStore& ks) {
             pw::set_vault_file_setting(file);
             justChosen = true;
         }
-        sync::Result r = v.open(file, ks);
+        sync::Result r;
+        run_busy(nullptr, [&] { r = v.open(file, ks); });       // (a key derivation, or two)
         if (r.ok()) return true;
         if (r.st == sync::Status::NotFound) {
             if (!justChosen) {
@@ -464,25 +501,25 @@ bool open_vault(HWND owner, pw::Vault& v, synckeys::KeyStore& ks) {
                 if (b == ID_MORE) { pw::set_vault_file_setting(L""); continue; }
                 if (b != ID_ADD) return false;
             }
-            crypto::Key key{};
-            int b = master_form(owner, Ask::New, file, L"", key);
-            if (b != IDOK) { if (justChosen) pw::set_vault_file_setting(L""); return false; }
-            SHCreateDirectoryExW(nullptr, folder_of(file).c_str(), nullptr);
-            r = v.create(file, ks, key);
-            if (r.ok()) return true;
+            sync::Result made;
+            int b = master_form(owner, Ask::New, file, L"", [&](const crypto::Key& key) {
+                SHCreateDirectoryExW(nullptr, folder_of(file).c_str(), nullptr);
+                return v.create(file, ks, key);
+            }, made);
+            if (b == IDOK && made.ok()) return true;
+            if (justChosen) pw::set_vault_file_setting(L"");
+            return false;
         }
-        std::wstring problem = r.message;
-        while (r.st == sync::Status::Locked) {
-            crypto::Key key{};
-            int b = master_form(owner, Ask::Open, file, problem, key);
-            if (b == ID_MORE) break;
-            if (b != IDOK) return false;
-            r = v.open_with(file, ks, key);
-            if (r.ok()) return true;
-            problem = r.message;
-            if (r.st != sync::Status::Locked) break;
+        bool another = false;
+        if (r.st == sync::Status::Locked) {
+            sync::Result got;
+            int b = master_form(owner, Ask::Open, file, r.message, [&](const crypto::Key& key) { return v.open_with(file, ks, key); }, got);
+            if (b == IDCANCEL) return false;
+            if (b == IDOK && got.ok()) return true;
+            if (b == IDOK) r = got;                 // (another problem than the password: below)
+            else another = true;
         }
-        if (r.st != sync::Status::Locked) {
+        if (!another) {
             Form f;
             f.icon = IDI_APP;
             f.title = kTitle;
@@ -538,6 +575,10 @@ void passwords_dialog(HWND owner) {
         if (v.key_predates_sync_keys())
             t += L"\nA device was removed from your sync since the master password was set: it can still open the database. "
                  L"Change the master password (More...).";
+        if (size_t n = v.unmerged().size())
+            t += L"\n" + (n == 1 ? std::wstring(L"A conflicted copy") : std::to_wstring(n) + L" conflicted copies") +
+                 L" of the database (saved at the same time on another device) can't be merged: a different master password opens "
+                 L"them. More... > Merge a conflicted copy.";
         return t;
     };
     f.text = describe();
@@ -577,7 +618,10 @@ void passwords_dialog(HWND owner) {
         std::string id = e.id;
         bool passkey = e.is_passkey();
         // (another PC's change that came in meanwhile counts as the starting point)
-        if (!id.empty()) { v.reload(); if (const pw::Entry* now = v.find(id)) e = *now; }
+        if (!id.empty()) {
+            run_busy(f, [&] { v.reload(); });
+            if (const pw::Entry* now = v.find(id)) e = *now;
+        }
         std::string saved;
         if (entry_form(f.wnd, v, e, saved)) {
             fill(f);
@@ -596,13 +640,16 @@ void passwords_dialog(HWND owner) {
     f.onActivate = [&](Form& f) { if (const pw::Entry* e = current(f)) edit(f, *e); };
     f.onTimer = [&](Form& f) {
         clipboard_tick(f.wnd);
-        if (editing) return;
-        // other PCs' changes, as the sync brings them
+        // (a job on the vault is running, or a form of ours is open over it: not now)
+        if (editing || s_busy || !v.is_open()) return;
+        // other PCs' changes, as the sync brings them (reading them can be a key derivation: a thread)
         if (GetTickCount64() - lastReload > 15000) {
             lastReload = GetTickCount64();
+            if (!v.stale()) return;
             std::string sel;
             if (const pw::Entry* e = current(f)) sel = e->id;
-            sync::Result rr = v.reload();
+            sync::Result rr;
+            run_busy(f, [&] { rr = v.reload(); });
             if (rr.ok()) refresh_text(f);
             else if (rr.message != f.text) { f.text = rr.message; layout(f, true); }    // (its master password changed elsewhere)
             fill(f);
@@ -624,12 +671,20 @@ void passwords_dialog(HWND owner) {
             case ID_EDIT: if (e) edit(f, *e); return false;
             case ID_DEL: {
                 if (!e) return false;
+                // (copied: the question's message loop runs the timer, whose reload can replace the entries)
+                std::string delId = e->id;
+                bool passkey = e->is_passkey();
                 std::wstring q = L"Delete \"" + e->title + L"\"? It goes into the database's Recycle Bin (KeePass apps show it there), "
                                  L"on your other PCs too, as the sync gets there." +
-                                 (e->is_passkey() ? L"\n\nThe site keeps knowing this passkey: remove it in the site's account settings too." : L"");
-                if (MessageBoxW(f.wnd, q.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return false;
-                bool passkey = e->is_passkey();
-                if (sync::Result r = v.remove(e->id); !r.ok()) warn(f.wnd, r.message);
+                                 (passkey ? L"\n\nThe site keeps knowing this passkey: remove it in the site's account settings too." : L"");
+                e = nullptr;
+                editing = true;
+                int answer = MessageBoxW(f.wnd, q.c_str(), kTitle, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+                editing = false;
+                if (answer != IDYES) return false;
+                sync::Result r;
+                run_busy(f, [&] { r = v.remove(delId); });
+                if (!r.ok()) warn(f.wnd, r.message);
                 fill(f);
                 refresh_text(f);
                 if (passkey) std::thread([] { passkey_provider_refresh(); }).detach();
@@ -654,6 +709,8 @@ void passwords_dialog(HWND owner) {
                 AppendMenuW(m, MF_STRING, IDM_PW_MOVE, L"Move the database...");
                 AppendMenuW(m, MF_STRING, IDM_PW_OTHER, L"Open another database...");
                 AppendMenuW(m, MF_STRING, IDM_PW_SHOW, L"Show the database file");
+                std::vector<std::wstring> copies = v.unmerged();
+                if (!copies.empty()) AppendMenuW(m, MF_STRING, IDM_PW_MERGE, L"Merge a conflicted copy...");
                 RECT r{};
                 GetWindowRect(f.button(ID_MORE), &r);
                 UINT cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_BOTTOMALIGN, r.left, r.top, f.wnd, nullptr);
@@ -663,21 +720,35 @@ void passwords_dialog(HWND owner) {
                     if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(v.path().c_str())) { SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0); ILFree(pidl); }
                 }
                 if (cmd == IDM_PW_CHANGE) {
-                    crypto::Key key{};
-                    if (master_form(f.wnd, Ask::Change, v.path(), L"", key) == IDOK) {
+                    sync::Result res;
+                    if (master_form(f.wnd, Ask::Change, v.path(), L"", [&](const crypto::Key& key) { return v.change_key(key); }, res) == IDOK &&
+                        res.ok())
+                        MessageBoxW(f.wnd, L"The master password is changed. KeePass apps on your other devices ask for the new one.",
+                                    kTitle, MB_OK | MB_ICONINFORMATION);
+                    refresh_text(f);
+                }
+                if (cmd == IDM_PW_MERGE) {
+                    for (auto& copy : copies) {
                         sync::Result res;
-                        run_busy(f, [&] { res = v.change_key(key); });
-                        if (!res.ok()) warn(f.wnd, res.message);
-                        else MessageBoxW(f.wnd, L"The master password is changed. KeePass apps on your other devices ask for the new one.",
-                                         kTitle, MB_OK | MB_ICONINFORMATION);
-                        refresh_text(f);
+                        int b = master_form(f.wnd, Ask::Copy, copy,
+                                            L"This copy of the database was saved on another device at the same time as yours, with "
+                                            L"another master password (the one before it was changed, or after). Type that one to "
+                                            L"merge its entries into yours; the copy is deleted then.",
+                                            [&](const crypto::Key& key) { return v.merge_copy(copy, key); }, res);
+                        if (b != IDOK) break;
+                        if (!res.ok()) { warn(f.wnd, res.message); break; }
                     }
+                    fill(f);
+                    refresh_text(f);
+                    std::thread([] { passkey_provider_refresh(); }).detach();
                 }
                 if (cmd == IDM_PW_MOVE) {
                     std::wstring to = where_form(f.wnd, v.path(), Where::Move);
                     if (!to.empty() && lower(to) != lower(v.path())) {
                         SHCreateDirectoryExW(nullptr, folder_of(to).c_str(), nullptr);
-                        if (sync::Result res = v.move_to(to); !res.ok()) warn(f.wnd, res.message);
+                        sync::Result res;
+                        run_busy(f, [&] { res = v.move_to(to); });
+                        if (!res.ok()) warn(f.wnd, res.message);
                         else pw::set_vault_file_setting(to);
                         fill(f);
                         refresh_text(f);
@@ -692,7 +763,9 @@ void passwords_dialog(HWND owner) {
                         if (!open_vault(f.wnd, v, *ks)) {
                             // (back to the one that was open)
                             pw::set_vault_file_setting(was);
-                            if (!v.open(was, *ks).ok()) return true;
+                            sync::Result back;
+                            run_busy(f, [&] { back = v.open(was, *ks); });
+                            if (!back.ok()) return true;
                         }
                         fill(f);
                         refresh_text(f);

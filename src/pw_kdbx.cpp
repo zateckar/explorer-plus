@@ -19,6 +19,7 @@ constexpr uint32_t kSig1 = 0x9AA2D903, kSig2 = 0xB54BFB67;
 constexpr uint32_t kInnerChaCha20 = 3;
 constexpr size_t kBlockSize = 1u << 20;         // the HMAC blocks written
 constexpr size_t kMaxFile = 512u << 20;
+constexpr uint64_t kMaxAesRounds = 1000000000ull;  // (about half a minute; KeePassXC's 1 s is some 30 million)
 
 void put16(Bytes& b, uint16_t v) { b.push_back((uint8_t)v); b.push_back((uint8_t)(v >> 8)); }
 void put32(Bytes& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back((uint8_t)(v >> (8 * i))); }
@@ -82,7 +83,7 @@ bool aes_cbc(bool encrypt, const uint8_t key[32], const uint8_t iv[16], const By
 
 // AES-KDF: the key encrypted `rounds` times with AES-256-ECB under the seed, then SHA-256
 bool aes_kdf(const crypto::Key& composite, const Bytes& seed, uint64_t rounds, crypto::Key& out) {
-    if (seed.size() != 32) return false;
+    if (seed.size() != 32 || rounds > kMaxAesRounds) return false;
     Alg a(BCRYPT_AES_ALGORITHM);
     KeyH k;
     if (!aes_key(seed.data(), BCRYPT_CHAIN_MODE_ECB, a, k)) return false;
@@ -115,29 +116,33 @@ bool argon2(const crypto::Key& composite, const VarDict& p, bool id, crypto::Key
     return true;
 }
 
-bool transform(const crypto::Key& composite, const VarDict& kdf, crypto::Key& out) {
+// Unsupported: a key derivation this doesn't know; KeyDerivation: its settings are out of range
+// (or the memory isn't there)
+Error transform(const crypto::Key& composite, const VarDict& kdf, crypto::Key& out) {
     Bytes uuid = kdf.bytes("$UUID");
-    if (uuid.size() != 16) return false;
-    if (memcmp(uuid.data(), kKdfAes, 16) == 0) return aes_kdf(composite, kdf.bytes("S"), kdf.number("R", 0), out);
-    if (memcmp(uuid.data(), kKdfArgon2d, 16) == 0) return argon2(composite, kdf, false, out);
-    if (memcmp(uuid.data(), kKdfArgon2id, 16) == 0) return argon2(composite, kdf, true, out);
-    return false;
+    if (uuid.size() != 16) return Error::Unsupported;
+    bool ok;
+    if (memcmp(uuid.data(), kKdfAes, 16) == 0) ok = aes_kdf(composite, kdf.bytes("S"), kdf.number("R", 0), out);
+    else if (memcmp(uuid.data(), kKdfArgon2d, 16) == 0) ok = argon2(composite, kdf, false, out);
+    else if (memcmp(uuid.data(), kKdfArgon2id, 16) == 0) ok = argon2(composite, kdf, true, out);
+    else return Error::Unsupported;
+    return ok ? Error::None : Error::KeyDerivation;
 }
 
-bool transformed_key(const crypto::Key& composite, const VarDict& kdf, KeyCache* cache, crypto::Key& out) {
+Error transformed_key(const crypto::Key& composite, const VarDict& kdf, KeyCache* cache, crypto::Key& out) {
     Bytes params = kdf.serialize();
     if (cache && cache->valid && cache->kdfParams == params && crypto::equal(cache->composite.data(), composite.data(), 32)) {
         out = cache->transformed;
-        return true;
+        return Error::None;
     }
-    if (!transform(composite, kdf, out)) return false;
+    if (Error e = transform(composite, kdf, out); e != Error::None) return e;
     if (cache) {
         cache->kdfParams = params;
         cache->composite = composite;
         cache->transformed = out;
         cache->valid = true;
     }
-    return true;
+    return Error::None;
 }
 
 // the inner random stream (ChaCha20): what protected values are XORed with, in document order
@@ -875,7 +880,7 @@ Error read(const Bytes& f, const crypto::Key& composite, Database& db, KeyCache*
     if (memcmp(hh.data(), f.data() + h.end, 32) != 0) return Error::Damaged;
 
     crypto::Key transformed, cipherKey;
-    if (!transformed_key(composite, kdf, cache, transformed)) return Error::Unsupported;
+    if (Error e = transformed_key(composite, kdf, cache, transformed); e != Error::None) return e;
     Hash64 hmacKey;
     derive(h.seed, transformed, cipherKey, hmacKey);
     crypto::wipe(transformed.data(), 32);
@@ -976,7 +981,7 @@ bool write(const Database& db, const crypto::Key& composite, Bytes& out, KeyCach
     size_t headerEnd = h.size();
 
     crypto::Key transformed, cipherKey;
-    if (!transformed_key(composite, db.kdf, cache, transformed)) return false;
+    if (transformed_key(composite, db.kdf, cache, transformed) != Error::None) return false;
     Hash64 hmacKey;
     derive(seed, transformed, cipherKey, hmacKey);
     crypto::wipe(transformed.data(), 32);

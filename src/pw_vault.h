@@ -3,6 +3,7 @@
 #include "pw_kdbx.h"
 #include "sync_backend.h"
 #include "sync_keys.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -59,8 +60,15 @@ public:
     sync::Result change_key(const crypto::Key& composite);
     // the file again when it changed (the sync brought another PC's version, or a conflicted copy to merge)
     sync::Result reload();
+    // reload() has something to read (cheap: the file's size and time, the conflicted copies)
+    bool stale() const;
     // the database (and its sealed key) to a new file there's nothing at yet
     sync::Result move_to(const std::wstring& path);
+    // conflicted copies that don't open with this database's key (saved before or after its
+    // master password changed): left beside it, not merged
+    std::vector<std::wstring> unmerged() const;
+    // one of those, opened with its own master password, merged in, then deleted
+    sync::Result merge_copy(const std::wstring& copyPath, const crypto::Key& composite);
 
     bool is_open() const { return m_open; }
     const std::vector<Entry>& entries() const { return m_entries; }
@@ -86,7 +94,9 @@ private:
     uint64_t m_stampSize = 0, m_stampTime = 0;
     std::string m_since;                    // umk_id of the ring generation when the key was set
     std::vector<Entry> m_entries;
+    std::map<std::wstring, std::pair<uint64_t, uint64_t>> m_unmerged;  // copy -> its size and time when it didn't open
 
+    std::vector<std::wstring> pending_copies() const;
     sync::Result load(const crypto::Key& composite);
     sync::Result write();
     sync::Result refresh();

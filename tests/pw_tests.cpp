@@ -602,6 +602,256 @@ void test_vault() {
     tu::rmrf(dir);
 }
 
+// a field of the file's header changed, and the header's SHA-256 made right again: the value
+// after `find` (a VarDict item's type, name and length) becomes `with`
+bool patch_header(Bytes& f, const Bytes& find, const Bytes& with) {
+    size_t p = 12;
+    while (p + 5 <= f.size()) {
+        uint8_t id = f[p];
+        uint32_t n;
+        memcpy(&n, &f[p + 1], 4);
+        p += 5 + n;
+        if (id == 0) break;
+    }
+    if (p + 32 > f.size()) return false;
+    auto it = std::search(f.begin(), f.begin() + (ptrdiff_t)p, find.begin(), find.end());
+    if (it == f.begin() + (ptrdiff_t)p) return false;
+    std::copy(with.begin(), with.end(), it + (ptrdiff_t)find.size());
+    crypto::Hash32 h = crypto::sha256(f.data(), p);
+    memcpy(f.data() + p, h.data(), 32);
+    return true;
+}
+Bytes vardict_item(uint8_t type, const std::string& name, uint32_t len) {
+    Bytes b{ type };
+    uint32_t n = (uint32_t)name.size();
+    b.insert(b.end(), (uint8_t*)&n, (uint8_t*)&n + 4);
+    b.insert(b.end(), name.begin(), name.end());
+    b.insert(b.end(), (uint8_t*)&len, (uint8_t*)&len + 4);
+    return b;
+}
+Bytes le64(uint64_t v) { return Bytes((uint8_t*)&v, (uint8_t*)&v + 8); }
+
+// key derivation settings beyond what's allowed: said so (not "another cipher"), before any work
+void test_kdf_limits() {
+    crypto::Key key = kdbx::composite_key("pass");
+    kdbx::Database x;
+    kdbx::Database db = small_db(kdbx::kKdfAes, kdbx::kCipherAes256);
+    Bytes file, bad;
+    CHECK(kdbx::write(db, key, file));
+    bad = file;
+    CHECK(patch_header(bad, vardict_item(kdbx::VarDict::UInt64, "R", 8), le64(1000000001)) && kdbx::read(bad, key, x) == kdbx::Error::KeyDerivation);
+    bad = file;
+    CHECK(patch_header(bad, vardict_item(kdbx::VarDict::UInt64, "R", 8), le64(1000)) && kdbx::read(bad, key, x) == kdbx::Error::None);
+    bad = file;
+    CHECK(patch_header(bad, vardict_item(kdbx::VarDict::ByteArray, "$UUID", 16), Bytes{ 0xEE }) && kdbx::read(bad, key, x) == kdbx::Error::Unsupported);
+    db.kdf.set_u64("R", 1000000001);
+    CHECK(!kdbx::write(db, key, file));
+
+    db = small_db(kdbx::kKdfArgon2id, kdbx::kCipherChaCha20);
+    CHECK(kdbx::write(db, key, file));
+    bad = file;
+    CHECK(patch_header(bad, vardict_item(kdbx::VarDict::UInt64, "M", 8), le64(3ull << 30)) && kdbx::read(bad, key, x) == kdbx::Error::KeyDerivation);
+    // the vault: what to change, in KeePassXC
+    std::wstring dir = tu::temp_root(L"pw-kdf");
+    std::wstring path = write_temp(dir, L"Passwords.kdbx", bad);
+    auto ks = synckeys::memory_key_store();
+    pw::Vault v;
+    sync::Result r = v.open_with(path, *ks, key);
+    CHECK(r.st == sync::Status::Rejected && r.message.find(L"key derivation") != std::wstring::npos && !v.is_open());
+    tu::rmrf(dir);
+}
+
+// merging: a group or an entry with its times
+kdbx::Node& group_in(kdbx::Node& parent, const std::string& uuid, uint64_t t) {
+    kdbx::Node& g = parent.add("Group");
+    g.add("UUID", uuid);
+    g.add("Name", "group");
+    kdbx::Node& times = g.add("Times");
+    times.add("LastModificationTime", kdbx::filetime_to_time(t));
+    times.add("LocationChanged", kdbx::filetime_to_time(t));
+    return g;
+}
+void entry_in(kdbx::Node& g, const std::string& uuid, const char* title, uint64_t mod, uint64_t moved) {
+    kdbx::Node& e = g.add("Entry");
+    e.add("UUID", uuid);
+    kdbx::Node& s = e.add("String");
+    s.add("Key", "Title");
+    s.add("Value", title);
+    kdbx::Node& times = e.add("Times");
+    times.add("LastModificationTime", kdbx::filetime_to_time(mod));
+    times.add("LocationChanged", kdbx::filetime_to_time(moved));
+}
+kdbx::Node* group_of(kdbx::Node& g, const std::string& uuid) {
+    if (g.child_text("UUID") == uuid) return &g;
+    for (auto& c : g.children)
+        if (c.name == "Group")
+            if (kdbx::Node* f = group_of(c, uuid)) return f;
+    return nullptr;
+}
+// the group an entry is in (and the entry)
+kdbx::Node* entry_group(kdbx::Node& g, const std::string& uuid, kdbx::Node** entry = nullptr) {
+    for (auto& c : g.children) {
+        if (c.name == "Entry" && c.child_text("UUID") == uuid) {
+            if (entry) *entry = &c;
+            return &g;
+        }
+        if (c.name == "Group")
+            if (kdbx::Node* f = entry_group(c, uuid, entry)) return f;
+    }
+    return nullptr;
+}
+std::string title_of(const kdbx::Node& e) {
+    for (auto& s : e.children) if (s.name == "String" && s.child_text("Key") == "Title") return s.child_text("Value");
+    return {};
+}
+
+void test_merge_cases() {
+    const uint64_t t0 = kdbx::time_to_filetime("2026-01-01T00:00:00Z"), hour = 36000000000ull;
+    // both deleted something at once, each into a Recycle Bin of its own: one bin, both in it
+    {
+        std::string x = kdbx::new_uuid(), y = kdbx::new_uuid(), ba = kdbx::new_uuid(), bb = kdbx::new_uuid();
+        kdbx::Database a = kdbx::create("Test");
+        entry_in(a.root_group(), x, "X", t0, t0);
+        entry_in(a.root_group(), y, "Y", t0, t0);
+        kdbx::Database b = a;
+        auto to_bin = [&](kdbx::Database& db, const std::string& bin, const std::string& id) {
+            db.meta().need("RecycleBinUUID").text = bin;
+            kdbx::Node& root = db.root_group();
+            kdbx::Node moving;
+            for (size_t i = 0; i < root.children.size(); ++i)
+                if (root.children[i].name == "Entry" && root.children[i].child_text("UUID") == id) {
+                    moving = std::move(root.children[i]);
+                    root.children.erase(root.children.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            moving.need("Times").need("LocationChanged").text = kdbx::filetime_to_time(t0 + hour);
+            group_in(root, bin, t0 + hour).children.push_back(std::move(moving));
+        };
+        to_bin(a, ba, x);
+        to_bin(b, bb, y);
+        pw::merge(a, b);
+        kdbx::Node* gx = entry_group(a.root_group(), x);
+        kdbx::Node* gy = entry_group(a.root_group(), y);
+        CHECK(a.meta().child_text("RecycleBinUUID") == ba && !group_of(a.root_group(), bb));
+        CHECK(gx && gy && gx->child_text("UUID") == ba && gy->child_text("UUID") == ba);
+        bool gone = false;
+        for (auto& d : a.xml.need("Root").need("DeletedObjects").children) gone |= d.child_text("UUID") == bb;
+        CHECK(gone);
+        pw::merge(a, b);                                                // (that device's file again: still one bin)
+        gy = entry_group(a.root_group(), y);
+        CHECK(!group_of(a.root_group(), bb) && gy && gy->child_text("UUID") == ba);
+        // the vault: neither is listed
+        std::wstring dir = tu::temp_root(L"pw-bins");
+        crypto::Key k = kdbx::composite_key("bins");
+        Bytes file;
+        CHECK(kdbx::write(a, k, file));
+        std::wstring path = write_temp(dir, L"Passwords.kdbx", file);
+        auto ks = synckeys::memory_key_store();
+        pw::Vault v;
+        CHECK(v.open_with(path, *ks, k).ok() && v.entries().empty());
+        v.close();
+        tu::rmrf(dir);
+    }
+    // a group deleted here (for good) isn't brought back by a copy from before; changed there later, it is
+    {
+        std::string g = kdbx::new_uuid(), z = kdbx::new_uuid();
+        kdbx::Database a = kdbx::create("Test");
+        entry_in(group_in(a.root_group(), g, t0), z, "Z", t0, t0);
+        kdbx::Database b = a;
+        auto& kids = a.root_group().children;
+        kids.erase(std::remove_if(kids.begin(), kids.end(), [&](const kdbx::Node& n) { return n.name == "Group" && n.child_text("UUID") == g; }), kids.end());
+        for (const std::string* id : { &g, &z }) {
+            kdbx::Node& d = a.xml.need("Root").need("DeletedObjects").add("DeletedObject");
+            d.add("UUID", *id);
+            d.add("DeletionTime", kdbx::filetime_to_time(t0 + hour));
+        }
+        pw::merge(a, b);
+        CHECK(!group_of(a.root_group(), g) && !entry_group(a.root_group(), z));
+        group_of(b.root_group(), g)->need("Times").need("LastModificationTime").text = kdbx::filetime_to_time(t0 + 2 * hour);
+        pw::merge(a, b);
+        CHECK(group_of(a.root_group(), g) && !entry_group(a.root_group(), z));
+    }
+    // moved here later, changed there later: the change, where it was moved here, and when
+    {
+        std::string g1 = kdbx::new_uuid(), g2 = kdbx::new_uuid(), e = kdbx::new_uuid();
+        kdbx::Database a = kdbx::create("Test"), b = kdbx::create("Test");
+        b.xml.need("Root").need("Group").need("UUID").text = a.root_group().child_text("UUID");
+        for (kdbx::Database* db : { &a, &b }) {
+            group_in(db->root_group(), g1, t0);
+            group_in(db->root_group(), g2, t0);
+        }
+        entry_in(*group_of(a.root_group(), g1), e, "E", t0, t0 + 2 * hour);
+        entry_in(*group_of(b.root_group(), g2), e, "E changed", t0 + 3 * hour, t0 + hour);
+        pw::merge(a, b);
+        kdbx::Node* en = nullptr;
+        kdbx::Node* at = entry_group(a.root_group(), e, &en);
+        CHECK(at && at->child_text("UUID") == g1 && en && title_of(*en) == "E changed");
+        CHECK(en && kdbx::time_to_filetime(en->need("Times").child_text("LocationChanged")) == t0 + 2 * hour);
+    }
+}
+
+// a write that fails leaves the vault as it was; trying again writes it once. A conflicted copy
+// under another master password is left (listed, not tried again) until merged with its own.
+void test_vault_retries() {
+    std::wstring dir = tu::temp_root(L"pw-retry");
+    std::wstring path = dir + L"\\Passwords.kdbx", tmp = path + L".tmp";
+    auto ks = synckeys::memory_key_store();
+    crypto::Key k1 = kdbx::composite_key("retry one"), k3 = kdbx::composite_key("retry three");
+    pw::Vault v;
+    CHECK(v.create(path, *ks, k1).ok());
+    pw::Entry e;
+    e.title = L"Mail";
+    e.password = L"p1";
+    CHECK(v.save(e).ok());
+    std::string id = e.id;
+
+    CHECK(CreateDirectoryW(tmp.c_str(), nullptr));                     // (the file can't be written)
+    pw::Entry n;
+    n.title = L"New";
+    CHECK(!v.save(n).ok() && v.entries().size() == 1);
+    pw::Entry changed = *v.find(id);
+    changed.password = L"p2";
+    CHECK(!v.save(changed).ok() && v.find(id)->password == L"p1");
+    CHECK(!v.remove(id).ok() && v.find(id));
+    CHECK(RemoveDirectoryW(tmp.c_str()));
+    CHECK(v.save(changed).ok() && v.save(n).ok() && v.entries().size() == 2);
+    const pw::Entry* got = v.find(id);
+    auto count = [](const std::wstring& h, const std::wstring& what) {
+        size_t c = 0;
+        for (size_t p = h.find(what); p != std::wstring::npos; p = h.find(what, p + 1)) ++c;
+        return c;
+    };
+    CHECK(got && got->password == L"p2" && count(got->history, L"\tp1") == 1 && count(got->history, L"\tp2") == 0);
+    pw::Vault w;
+    CHECK(w.open(path, *ks).ok() && w.entries().size() == 2 && w.find(id)->password == L"p2");
+    w.close();
+
+    // a conflicted copy saved under another master password
+    std::wstring otherDir = dir + L"\\other";
+    CHECK(CreateDirectoryW(otherDir.c_str(), nullptr));
+    {
+        auto ks3 = synckeys::memory_key_store();
+        pw::Vault o;
+        CHECK(o.create(otherDir + L"\\Passwords.kdbx", *ks3, k3).ok());
+        pw::Entry c;
+        c.title = L"From the copy";
+        CHECK(o.save(c).ok());
+        o.close();
+    }
+    std::wstring copy = dir + L"\\Passwords (conflicted copy, PC3, 2026-12-19).kdbx";
+    CHECK(CopyFileW((otherDir + L"\\Passwords.kdbx").c_str(), copy.c_str(), FALSE));
+    CHECK(v.stale() && v.reload().ok() && v.entries().size() == 2);
+    CHECK(v.unmerged() == std::vector<std::wstring>{ copy } && exists(copy));
+    CHECK(!v.stale());                                                 // (not tried again)
+    CHECK(v.merge_copy(copy, k1).st == sync::Status::Locked && exists(copy));
+    CHECK(v.merge_copy(copy, k3).ok() && !exists(copy) && v.unmerged().empty() && v.entries().size() == 3 && by_title(v, L"From the copy"));
+    pw::Vault again;
+    CHECK(again.open_with(path, *ks, k1).ok() && again.entries().size() == 3);   // (written with this one's key)
+    again.close();
+    v.close();
+    tu::rmrf(dir);
+}
+
 } // namespace
 
 void run_pw_tests() {
@@ -616,4 +866,7 @@ void run_pw_tests() {
     test_pem();
     test_keepassxc_file();
     test_vault();
+    test_kdf_limits();
+    test_merge_cases();
+    test_vault_retries();
 }

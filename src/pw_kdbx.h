@@ -89,7 +89,10 @@ struct Database {
 // A new database: AES-256, gzip, Argon2id (64 MiB, 2 lanes), one root group named `name`.
 Database create(const std::string& name);
 
-enum class Error { None, NotKdbx, OldVersion, Unsupported, WrongKey, Damaged };
+// Unsupported: a cipher or key derivation this doesn't know; KeyDerivation: the key derivation's
+// settings are out of range (Argon2 over 2 GiB or 64 lanes, AES-KDF over 10^9 rounds) or its
+// memory couldn't be had
+enum class Error { None, NotKdbx, OldVersion, Unsupported, WrongKey, Damaged, KeyDerivation };
 // The derived key is slow on purpose (Argon2): kept for the next read or write with the same
 // composite key and KDF parameters.
 struct KeyCache {
