@@ -185,6 +185,61 @@ static bool is_fs_folder(PCIDLIST_ABSOLUTE folder) {
     return folder && !ILIsEmpty(folder) && !search_is_results(folder) && SHGetPathFromIDListW(folder, path);
 }
 
+// A column is as wide in every folder: set once, it stays so wherever it shows (a folder keeps
+// which columns it has and their order, not their widths: each folder's own widths made the
+// columns change a little from folder to folder, a parent's not the child's). By column:
+// "{fmtid}/pid/width;..."; none yet: the widths "Apply to all folders" set.
+static const wchar_t kWidthsKey[] = L"::widths";
+
+struct SharedWidth { PROPERTYKEY key; int width96; };
+
+static std::vector<SharedWidth> shared_widths() {
+    std::vector<SharedWidth> out;
+    const std::wstring* s = settings_columns_for(kWidthsKey);
+    if (!s) s = settings_columns_for(kDefaultKey);
+    if (!s) return out;
+    size_t pos = 0;
+    while (pos < s->size()) {
+        size_t end = s->find(L';', pos);
+        std::wstring part = s->substr(pos, end == std::wstring::npos ? std::wstring::npos : end - pos);
+        pos = end == std::wstring::npos ? s->size() : end + 1;
+        size_t a = part.find(L'/'), b = part.find(L'/', a + 1);
+        if (a == std::wstring::npos || b == std::wstring::npos) continue;
+        SharedWidth w{};
+        if (FAILED(CLSIDFromString(part.substr(0, a).c_str(), &w.key.fmtid))) continue;
+        w.key.pid = (DWORD)wcstoul(part.c_str() + a + 1, nullptr, 10);
+        w.width96 = std::clamp(_wtoi(part.c_str() + b + 1), 20, 2000);
+        out.push_back(w);
+    }
+    return out;
+}
+
+// the columns' widths as set (a column never set keeps the one it has)
+static void take_shared_widths(ColumnSet& cols) {
+    std::vector<SharedWidth> ws = shared_widths();
+    for (auto& c : cols)
+        for (auto& w : ws)
+            if (same_key(c.key, w.key)) { c.width96 = w.width96; break; }
+}
+
+// the widths of `cols` the ones of every folder from now on
+static void remember_widths(const ColumnSet& cols) {
+    std::vector<SharedWidth> ws = shared_widths();
+    for (auto& c : cols) {
+        auto it = std::find_if(ws.begin(), ws.end(), [&](const SharedWidth& w) { return same_key(w.key, c.key); });
+        if (it != ws.end()) it->width96 = c.width96;
+        else ws.push_back({ c.key, c.width96 });
+    }
+    std::wstring s;
+    for (auto& w : ws) {
+        WCHAR g[64]{};
+        StringFromGUID2(w.key.fmtid, g, 64);
+        if (!s.empty()) s += L';';
+        s += g + (L"/" + std::to_wstring(w.key.pid) + L"/" + std::to_wstring(w.width96));
+    }
+    settings_set_columns_for(kWidthsKey, s);
+}
+
 ColumnSet columns_for_folder(PCIDLIST_ABSOLUTE folder) {
     const std::wstring* s = settings_columns_for(folder_settings_key(folder));
     if (s) return columns_parse(*s);
@@ -213,8 +268,10 @@ static bool same_set(const ColumnSet& a, const ColumnSet& b) {
 // starts, the columns only when its listing arrives
 static std::wstring s_columnsKey[kPanes];
 
-void columns_apply(const ColumnSet& cols, bool keepWidths) {
-    if (cols.empty() || !g_pane->list) return;
+void columns_apply(const ColumnSet& set, bool keepWidths) {
+    if (set.empty() || !g_pane->list) return;
+    ColumnSet cols = set;
+    take_shared_widths(cols);
     std::wstring key = folder_settings_key(g_pane->current);   // (called with the listing of g_pane->current)
     bool sameFolder = s_columnsKey[g_pane->index] == key;
     s_columnsKey[g_pane->index] = std::move(key);
@@ -453,7 +510,10 @@ void columns_set_default_from_current() {
     settings_set_columns_for(kDefaultKey, current_serialized());
 }
 
-void columns_forget_default() { settings_set_columns_for(kDefaultKey, L""); }
+void columns_forget_default() {
+    settings_set_columns_for(kDefaultKey, L"");
+    settings_set_columns_for(kWidthsKey, L"");      // (the standard widths too)
+}
 
 // the remembered set keeps Name first (normalize): a header showing another order would go
 // back to it on the next listing, so the header doesn't take one
@@ -470,6 +530,18 @@ void columns_widths_changed() {
         // a width no stored value shows (at some DPI / text sizes the steps are 2 px): the
         // nearest one that is, here as in the other list and after a restart
         if (SC(g_pane->columns[i].width96) != w) ListView_SetColumnWidth(g_pane->list, i, SC(g_pane->columns[i].width96));
+    }
+    remember_widths(g_pane->columns);
+    // the other list (any folder) shows the columns set as wide now, not on its next listing
+    std::vector<SharedWidth> ws = shared_widths();
+    for (Pane& o : g_panes) {
+        if (&o == g_pane || !o.list) continue;
+        for (int i = 0; i < (int)o.columns.size(); ++i) {
+            auto it = std::find_if(ws.begin(), ws.end(), [&](const SharedWidth& w) { return same_key(w.key, o.columns[i].key); });
+            if (it == ws.end() || it->width96 == o.columns[i].width96) continue;
+            o.columns[i].width96 = it->width96;
+            ListView_SetColumnWidth(o.list, i, SC(it->width96));
+        }
     }
     save_current();
 }

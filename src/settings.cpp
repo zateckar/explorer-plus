@@ -253,7 +253,9 @@ static void prune(IniDoc& d, const wchar_t* sec, size_t cap) {
     };
     s->lines.erase(std::remove_if(s->lines.begin(), s->lines.end(), gone), s->lines.end());
     for (size_t n = count(); n > cap;) {
-        auto it = std::find_if(s->lines.begin(), s->lines.end(), [](const IniLine& l) { return l.entry; });
+        // the oldest folder's (never the app's own: "::fs-default", "::widths", virtual folders)
+        auto it = std::find_if(s->lines.begin(), s->lines.end(),
+                               [](const IniLine& l) { return l.entry && fs_key(ini_unescape_key(l.key)); });
         if (it == s->lines.end()) break;
         s->lines.erase(it);
         --n;

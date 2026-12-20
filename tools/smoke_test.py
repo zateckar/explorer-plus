@@ -1352,6 +1352,22 @@ else:
     check('both lists on one folder', False, (app.item_count(), count2()))
 check('... Back: the first list on its own folder again', wait_for(lambda: app.item_count() == n_data, 5),
       (app.item_count(), n_data))
+# a column is as wide in every folder: set in one, the other list (another folder) and a
+# folder further in show it so (each folder's own widths once differed a little: "drift")
+w_name = column_widths(app.list)[0]
+if header_drag(app.list, w_name - 2, w_name + 22):
+    w_set = column_widths(app.list)[0]
+    check('a column set in one folder is as wide in the other list\'s folder',
+          w_set != w_name and wait_for(lambda: column_widths(list2)[0] == w_set, 3),
+          (w_name, w_set, column_widths(list2)[0]))
+    app.go(os.path.join(data, 'sub'))
+    check('... and in a folder further in', wait_for(lambda: app.title().startswith('sub'), 3)
+          and column_widths(app.list)[0] == w_set, (app.title(), column_widths(app.list)[0], w_set))
+    app.command(IDM['BACK'])
+    check('... and back in its own folder', wait_for(lambda: app.item_count() == n_data, 5)
+          and column_widths(app.list)[0] == w_set, (app.item_count(), column_widths(app.list)[0], w_set))
+else:
+    skip('a column is as wide in every folder', 'the header is covered')
 u.SetCursorPos(pointer.x, pointer.y)
 widths_before_restart = column_widths(app.list)
 dual_before_restart = shown_widths(list2)
