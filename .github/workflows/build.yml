@@ -135,6 +135,13 @@ jobs:
         shell: pwsh
         run: python -I tools/sync_test.py build-release/explorer-plus.exe build-sync-e2e
 
+      - name: Update end to end (a release from a local server)
+        # a signal for now, as the sync run above
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: pwsh
+        run: python -I tools/update_test.py build-release/explorer-plus.exe build-update-e2e
+
       - name: Smoke test screenshots
         if: always() && steps.smoke.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -161,6 +161,7 @@ enum : UINT_PTR {
     TIMER_ENUM_HELD = 5,            // listing results held while a rename box is open (per pane)
     TIMER_FOLDER_SIZES = 6,         // folders changed inside, waiting to be walked again (per pane)
     TIMER_SETTINGS_SAVE = 7,        // views, columns, preferences changed: saved every few minutes (not lost in a crash)
+    TIMER_UPDATE = 8,               // the daily look for a new version (update_ui.h)
 };
 
 // heap op passed via WM_ENUM_DONE

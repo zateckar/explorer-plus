@@ -111,6 +111,7 @@
 #define IDM_MEDIA_TYPES      40107  // the media file types Explorer Plus opens
 #define IDM_SYNC_FOLDERS     40112  // Sync folders (docs/sync-plan.md)
 #define IDM_PASSWORDS        40114  // Passwords (docs/passwords.md)
+#define IDM_UPDATE           40115  // Check for updates (update_ui.h)
 #define IDM_DEFAULT_FOLDERS  40113  // Default file manager: folders from anywhere in Windows open here
 #define IDM_NOTEPAD          40108  // the Notepad window (its tabs as left)
 #define IDM_PLAYER           40109  // the media player's window (brought forward; an empty one when none)

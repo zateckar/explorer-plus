@@ -208,6 +208,17 @@ Get-Content SHA256SUMS.txt | ForEach-Object {
 
 Unsigned builds trigger a SmartScreen prompt on first run ("More info" → "Run anyway").
 
+### Updates
+
+Once a day a release build asks GitHub for the newest release. A newer one shows as a
+download button in the navigation row; "…" ▸ "Check for updates..." looks at any time.
+Nothing is downloaded until you press "Update and restart": the zip's SHA-256 is checked
+against the one GitHub publishes, `explorer-plus.exe` (and the passkey package, when the
+release has one) is replaced where it is, and the window opens again with its tabs. Other
+Explorer Plus windows, the player, the Notepad and picture editors stay open and go on with
+the old version until they're closed; the sync agent restarts with the new one. The folder
+has to be writable for you (not `Program Files`). Turn the daily look off in the same window.
+
 Command line: `explorer-plus.exe [--new-window] [folder or file]`; a file opens its folder
 with the file selected. Without `--new-window`, a window already open takes the folder as a tab. `explorer-plus.exe --play <file>` plays a media file or playlist (or
 shows a picture) in the player, as the registered file types do. `explorer-plus.exe --notepad
@@ -247,6 +258,8 @@ order3=open
 [prefs]
 ; 0: Alt+Q is left to other programs (Take a screenshot stays in the "…" menu)
 screenshotHotkey=1
+; 0: no daily look for a new version
+updateCheck=1
 ```
 
 `[tree]` caches the Quick access pins so they show instantly; it is rewritten
@@ -269,6 +282,7 @@ Environment variables (diagnostics and tests):
 | `EXPLORERPLUS_SYNC_KDF_KIB=<KiB>` | tests: a cheaper Argon2id for sync codes (only with `EXPLORERPLUS_SETTINGS`) |
 | `EXPLORERPLUS_SYNC_MANIFEST_GRACE=<s>` | tests: how long the storage and the manifest may disagree before it's reported |
 | `EXPLORERPLUS_SYNC_TRASH=1` | tests: sync keeps deleted files in its own folder, not the Recycle Bin |
+| `EXPLORERPLUS_UPDATE_URL=http://127.0.0.1:<port>` | tests: releases from this server instead of GitHub |
 | `EXPLORERPLUS_AZDO_TEST_URL`, `_PAT` | sync tests: run the Azure DevOps end-to-end tests against this repository |
 
 ## Troubleshooting
@@ -302,6 +316,7 @@ python -I tools/smoke_test.py build\explorer-plus.exe build\smoke   # GUI smoke 
 python -I tools/perf.py build\explorer-plus.exe build\perf 5         # startup / 30k files / scroll / sort / views / resize
 python -I tools/startup.py build\explorer-plus.exe build\startup 7     # startup as seen: main window, Notepad (and its tabs), player
 python -I tools/sync_test.py build\explorer-plus.exe build\synctest  # three devices syncing through the agents
+python -I tools/update_test.py build\explorer-plus.exe build\updatetest  # finds, downloads and installs a newer version
 build\explorer-plus-sync-tests.exe --bench 10000 2048                # sync benchmark: small files + a 2 GB file, encrypted vs. copied
 ```
 
@@ -331,6 +346,11 @@ published as a GitHub release, nothing to do by hand:
   `2026.10.10.57`, tag `v2026.10.10.57` (also in the exe's Properties → Details);
 - release notes: the commits since the previous release, subject and description, so
   write commit messages for the people reading them.
+
+Copies already out there offer each release as an update. The repository they ask is the git
+remote `origin` at configure time (a fork's builds: the fork), or
+`-DEXPLORERPLUS_UPDATE_REPO=<owner>/<name>`. The tag, the zip's name
+(`explorer-plus-<version>-win-x64.zip`) and `SHA256SUMS.txt` are what they look for.
 
 Pull requests are built and tested but not released. To sign the exe, add the
 repository secrets `SIGNING_CERT_PFX_BASE64` (base64 of the .pfx) and `SIGNING_CERT_PASSWORD`.
@@ -363,7 +383,8 @@ src/settings, ini, theme, perf, crash   settings.ini, colours and fonts, profili
 src/cmdline            command line and typed-path text
 src/sync_*             Sync folders: engine, stores (folder, s3, git, azdo), encryption and keys, agent, IPC, UI
 src/pw_*               Passwords: KeePass KDBX 4 files, the vault (sealed key, merge), one-time codes, passkeys (P-256, CBOR), Windows passkey provider, UI
-src/form               the themed dialogs of Sync folders and Passwords
+src/update*            new versions: GitHub's releases, the download, the swap of the exe, its window
+src/form               the themed dialogs of Sync folders, Passwords and updates
 src/crypto*, sigv4, credstore, http, proc   cryptography, AWS signatures, Credential Manager, WinHTTP, child processes
 third_party/monocypher Monocypher (cryptography, CC0 / BSD-2-Clause)
 tests/                 unit tests (ctest)

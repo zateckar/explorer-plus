@@ -4,16 +4,21 @@
 #include "theme.h"
 #include "acc.h"
 #include "kbdrow.h"
+#include "update_ui.h"
 
 // Segoe Fluent Icons / MDL2 share these code points (the Notepad's and the player's as in the
-// "..." menu). The last one, "...", holds the command bar's commands while that row is hidden.
-static const wchar_t  kGlyph[] = { L'\xE72B', L'\xE72A', L'\xE74A', L'\xE72C', L'\xE70B', L'\xE768', L'\xE712' };
-static const int      kCmd[]   = { IDM_NAV_BACK, IDM_NAV_FORWARD, IDM_NAV_UP, IDM_NAV_REFRESH, IDM_NOTEPAD, IDM_PLAYER, IDM_TOOLS_MENU };
+// "..." menu). The update button shows only while a newer version is
+// known. The last one, "...", holds the command bar's commands while that row is hidden.
+static const wchar_t  kGlyph[] = { L'\xE72B', L'\xE72A', L'\xE74A', L'\xE72C', L'\xE70B', L'\xE768', L'\xE896', L'\xE712' };
+static const int      kCmd[]   = { IDM_NAV_BACK, IDM_NAV_FORWARD, IDM_NAV_UP, IDM_NAV_REFRESH, IDM_NOTEPAD, IDM_PLAYER, IDM_UPDATE, IDM_TOOLS_MENU };
 static const wchar_t* kTip[]   = { L"Back (Alt+Left Arrow)", L"Forward (Alt+Right Arrow)",
                                    L"Up to parent folder (Alt+Up Arrow)", L"Refresh (F5)", L"Notepad", L"Player",
+                                   L"A new version of Explorer Plus is available",
                                    L"New, Cut, Copy, Paste, Sort, View and more" };
-constexpr int kMax = 7;
-static int count() { return g_cmdBarVisible ? kMax - 1 : kMax; }
+constexpr int kMax = 8;
+// the buttons there now: position in the row -> index above
+static int count() { return kMax - (g_cmdBarVisible ? 1 : 0) - (update_available() ? 0 : 1); }
+static int at(int pos) { return pos >= kMax - 2 && !update_available() ? pos + 1 : pos; }
 
 static HWND s_bar = nullptr, s_tip = nullptr;
 static int s_hover = -1, s_pressed = -1;
@@ -29,7 +34,7 @@ static RECT btn_rect(int i, int h) {
 }
 
 static bool btn_enabled(int i) {
-    switch (kCmd[i]) {
+    switch (kCmd[at(i)]) {
         case IDM_NAV_BACK:    return tabmodel_can_back();
         case IDM_NAV_FORWARD: return tabmodel_can_forward();
         case IDM_NAV_UP:      return navigation_can_up();
@@ -54,6 +59,8 @@ static void update_tips(HWND hwnd) {
         ti.hwnd = hwnd;
         ti.uId = (UINT_PTR)i;
         ti.rect = i < count() ? btn_rect(i, rc.bottom) : RECT{};
+        ti.lpszText = const_cast<LPWSTR>(i < count() ? kTip[at(i)] : L"");
+        SendMessageW(s_tip, TTM_UPDATETIPTEXTW, 0, (LPARAM)&ti);
         SendMessageW(s_tip, TTM_NEWTOOLRECTW, 0, (LPARAM)&ti);
     }
 }
@@ -73,8 +80,8 @@ static void add_tooltips(HWND hwnd) {
 }
 
 // screen readers: the buttons by name, shortcut and whether they can be used now
-static const wchar_t* kName[] = { L"Back", L"Forward", L"Up", L"Refresh", L"Notepad", L"Player", L"See more" };
-static const wchar_t* kKeys[] = { L"Alt+Left Arrow", L"Alt+Right Arrow", L"Alt+Up Arrow", L"F5", L"", L"", L"" };
+static const wchar_t* kName[] = { L"Back", L"Forward", L"Up", L"Refresh", L"Notepad", L"Player", L"Update Explorer Plus", L"See more" };
+static const wchar_t* kKeys[] = { L"Alt+Left Arrow", L"Alt+Right Arrow", L"Alt+Up Arrow", L"F5", L"", L"", L"", L"" };
 static const AccSource s_acc = [] {
     AccSource a;
     a.name = L"Navigation";
@@ -82,9 +89,9 @@ static const AccSource s_acc = [] {
     a.count = [] { return count(); };
     a.child = [](int i) {
         AccChild c;
-        c.name = kName[i];
-        c.shortcut = kKeys[i];
-        c.role = kCmd[i] == IDM_TOOLS_MENU ? ROLE_SYSTEM_BUTTONMENU : ROLE_SYSTEM_PUSHBUTTON;
+        c.name = kName[at(i)];
+        c.shortcut = kKeys[at(i)];
+        c.role = kCmd[at(i)] == IDM_TOOLS_MENU ? ROLE_SYSTEM_BUTTONMENU : ROLE_SYSTEM_PUSHBUTTON;
         RECT rc{}; GetClientRect(s_bar, &rc);
         c.rc = btn_rect(i, rc.bottom);
         if (!btn_enabled(i)) c.state |= STATE_SYSTEM_UNAVAILABLE;
@@ -94,7 +101,7 @@ static const AccSource s_acc = [] {
         c.action = L"Press";
         return c;
     };
-    a.action = [](int i) { PostMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[i], 0), 0); };
+    a.action = [](int i) { PostMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[at(i)], 0), 0); };
     a.focus = [] { return s_kbd.focus; };
     return a;
 }();
@@ -102,7 +109,7 @@ static const AccSource s_acc = [] {
 static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT kr = 0;
     if (s_kbd.handle(hwnd, msg, wp, &kr, count(), btn_enabled,
-                     [](int i) { SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[i], 0), 0); }))
+                     [](int i) { SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[at(i)], 0), 0); }))
         return kr;
     switch (msg) {
         case WM_GETOBJECT: return acc_get_object(hwnd, wp, lp, &s_acc);
@@ -118,7 +125,7 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RECT r = btn_rect(i, bp.rc.bottom);
                 if (en && (s_hover == i || s_pressed == i))
                     fill_rrect(bp.dc, r, S(4), s_pressed == i ? p.pressed : p.hover);
-                draw_glyph(bp.dc, kGlyph[i], r, en ? p.text : p.textDisabled, 16);
+                draw_glyph(bp.dc, kGlyph[at(i)], r, !en ? p.textDisabled : kCmd[at(i)] == IDM_UPDATE ? p.accent : p.text, 16);
                 if (s_kbd.focus == i) kbdrow_ring(bp.dc, r, S(4));
             }
             return 0;
@@ -151,7 +158,7 @@ static LRESULT CALLBACK bar_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (GetCapture() == hwnd) ReleaseCapture();
             InvalidateRect(hwnd, nullptr, FALSE);
             if (h >= 0 && h == pressed && btn_enabled(h))
-                SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[h], 0), 0);
+                SendMessageW(g_main, WM_COMMAND, MAKEWPARAM(kCmd[at(h)], 0), 0);
             return 0;
         }
         case WM_CAPTURECHANGED:
@@ -183,7 +190,7 @@ void navbar_refresh() {
 
 POINT navbar_menu_point() {
     RECT rc{}; GetClientRect(s_bar, &rc);
-    RECT r = btn_rect(kMax - 1, rc.bottom);
+    RECT r = btn_rect(count() - (g_cmdBarVisible ? 0 : 1), rc.bottom);
     POINT pt{ r.left, r.bottom + S(4) };
     ClientToScreen(s_bar, &pt);
     return pt;

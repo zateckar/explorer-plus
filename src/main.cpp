@@ -43,6 +43,7 @@ using std::min;
 #include "notepad.h"
 #include "sync_agent.h"
 #include "sync_ui.h"
+#include "update_ui.h"
 #include <uxtheme.h>
 #include <dwmapi.h>
 #include <oleacc.h>
@@ -545,6 +546,7 @@ static void on_command(WORD id) {
         case IDM_DEFAULT_FOLDERS: assoc_folders_toggle(g_main); break;
         case IDM_SYNC_FOLDERS: sync_folders_dialog(g_main); break;
         case IDM_PASSWORDS: passwords_dialog(g_main); break;
+        case IDM_UPDATE: update_dialog(g_main); break;
         case IDM_NOTEPAD: notepad_open({}); break;
         case IDM_PLAYER: player_show(); break;
 
@@ -750,6 +752,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!g_treeVisible) ShowWindow(g_tree, SW_HIDE);   // hidden when the app was closed
             address_create(hwnd);
             build_search();
+            update_start(hwnd);             // (a newer version known: its button in the row)
             g_navbar = navbar_create(hwnd);
             tabstrip_create(hwnd);
             if (g_cmdBarVisible) cmdbar_create(hwnd);   // (hidden: made once it shows)
@@ -849,6 +852,7 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == TIMER_SEARCH) { search_on_timer(); return 0; }
             if (wp == TIMER_TABS_PERSIST) { tabs_persist_now(); return 0; }
             if (wp == TIMER_SETTINGS_SAVE) { if (settings_dirty()) settings_save_all(); return 0; }
+            if (wp == TIMER_UPDATE) { update_on_timer(hwnd); return 0; }
             // a list's own timers: the base id + 100 * its index (pane_timer)
             if (wp / 100 >= (WPARAM)kPanes) break;
             PaneScope ps(&g_panes[wp / 100]);
@@ -1008,8 +1012,10 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             save_window_state(hwnd);
             // the tabs are saved: the next window started gets them, though an editor or the
             // player still open keeps this process (it opened as an extra window without them)
+            bool ownedTabs = s_tabsOwner != nullptr;
             if (s_tabsOwner) { CloseHandle(s_tabsOwner); s_tabsOwner = nullptr; }
             RemovePropW(hwnd, kTabsProp);
+            update_restart(ownedTabs);      // (updated: the new exe takes the tabs)
             // gone from the screen now (saved first: the placement says whether it is
             // maximized): destroying the children takes a while with a big navigation pane,
             // the tree control spends ~50 us on each node it deletes

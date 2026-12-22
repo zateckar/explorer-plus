@@ -14,6 +14,7 @@ using std::min;
 #include "kbdrow.h"
 #include "foldersizes.h"
 #include "assoc.h"
+#include "update_ui.h"
 #include <vector>
 
 namespace {                            // (groups.cpp has a Kind of its own)
@@ -266,6 +267,7 @@ static HMENU build_more_menu() {
     AppendMenuW(m, MF_STRING | menu_flag(assoc_folders_on()), IDM_DEFAULT_FOLDERS, L"Default file manager");
     AppendMenuW(m, MF_STRING, IDM_SYNC_FOLDERS, L"Sync folders...");
     AppendMenuW(m, MF_STRING, IDM_PASSWORDS, L"Passwords...");
+    AppendMenuW(m, MF_STRING, IDM_UPDATE, update_menu_text());
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_VIEW_CMDBAR, L"Hide command bar");   // back into the nav row's "..."
     return m;
@@ -356,6 +358,7 @@ void cmdbar_show_tools() {
     item(IDM_DEFAULT_FOLDERS, L"Default file &manager", 0, L"", assoc_folders_on());
     item(IDM_SYNC_FOLDERS, L"Sync fo&lders...", L'\xE895');
     item(IDM_PASSWORDS, L"Passwords...", L'\xE8D7');     // (every letter of it has a mnemonic above)
+    item(IDM_UPDATE, update_menu_text(), L'\xE896');
     UINT id = flyout_track(g_main, pt, row, list);
     DestroyMenu(sort);
     DestroyMenu(view);

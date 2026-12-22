@@ -33,6 +33,24 @@ string(REPLACE "\"" "&quot;" EP_PACKAGE_PUBLISHER_XML "${EP_PACKAGE_PUBLISHER_XM
 set(EP_PACKAGE_PUBLISHER_C "${EXPLORERPLUS_PACKAGE_PUBLISHER}")
 string(REPLACE "\\" "\\\\" EP_PACKAGE_PUBLISHER_C "${EP_PACKAGE_PUBLISHER_C}")
 string(REPLACE "\"" "\\\"" EP_PACKAGE_PUBLISHER_C "${EP_PACKAGE_PUBLISHER_C}")
+# Where new versions come from (src/update.cpp): the GitHub releases of this repository, the
+# git remote "origin" unless given. (Only owner/name is taken from the URL, never a token in it.)
+set(EXPLORERPLUS_UPDATE_REPO "" CACHE STRING "GitHub repository (owner/name) whose releases are offered as updates (default: the git remote)")
+set(EP_UPDATE_REPO "${EXPLORERPLUS_UPDATE_REPO}")
+if(NOT EP_UPDATE_REPO)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" config --get remote.origin.url
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE EP_REMOTE ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(EP_REMOTE MATCHES "github\\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/?$")
+            string(REGEX REPLACE "\\.git$" "" EP_UPDATE_REPO "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+endif()
+if(NOT EP_UPDATE_REPO)
+    set(EP_UPDATE_REPO "zateckar/explorer-plus")      # (a source zip, a remote elsewhere)
+endif()
+message(STATUS "Updates from: github.com/${EP_UPDATE_REPO}")
 configure_file(src/version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/version.h @ONLY)
 configure_file(res/app.manifest.in ${CMAKE_CURRENT_BINARY_DIR}/generated/app.manifest @ONLY)
 
@@ -68,8 +86,9 @@ set(EP_SYNC_CORE_SOURCES
     src/pw_core.cpp
     src/pw_kdbx.cpp
     src/pw_vault.cpp
+    src/update.cpp
 )
-set(EP_SYNC_LIBS bcrypt ncrypt winhttp advapi32 credui normaliz shell32 ole32 uuid)
+set(EP_SYNC_LIBS bcrypt ncrypt winhttp advapi32 credui normaliz shell32 ole32 uuid version)
 set_source_files_properties(third_party/monocypher/monocypher.c src/crypto.cpp src/crypto_file.cpp src/crypto_names.cpp
     PROPERTIES COMPILE_OPTIONS -O2)
 
@@ -80,6 +99,7 @@ add_executable(explorer-plus WIN32
     src/form.cpp
     src/pw_ui.cpp
     src/pw_passkey.cpp
+    src/update_ui.cpp
     src/appstate.cpp
     src/shell_utils.cpp
     src/main.cpp
@@ -211,7 +231,7 @@ if(EXPLORERPLUS_TESTS)
     add_test(NAME fuzz COMMAND explorer-plus-tests --fuzz 400000)
 
     # the sync feature: crypto (published vectors), file format, names, planner, engine, stores
-    add_executable(explorer-plus-sync-tests tests/sync_tests.cpp tests/sync_engine_tests.cpp tests/sync_crypt_tests.cpp tests/sync_git_tests.cpp tests/sync_azdo_tests.cpp tests/sync_s3_tests.cpp tests/sync_bench.cpp tests/pw_tests.cpp ${EP_SYNC_CORE_SOURCES})
+    add_executable(explorer-plus-sync-tests tests/sync_tests.cpp tests/sync_engine_tests.cpp tests/sync_crypt_tests.cpp tests/sync_git_tests.cpp tests/sync_azdo_tests.cpp tests/sync_s3_tests.cpp tests/sync_bench.cpp tests/pw_tests.cpp tests/update_tests.cpp ${EP_SYNC_CORE_SOURCES})
     target_include_directories(explorer-plus-sync-tests PRIVATE src)
     target_compile_options(explorer-plus-sync-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
     target_compile_definitions(explorer-plus-sync-tests PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000000)
