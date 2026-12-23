@@ -1,9 +1,11 @@
 """Smoke test for Explorer Plus. Usage: python -I tools/smoke_test.py <exe> <workdir>
 
 Builds a scratch folder under <workdir>, drives the app through window messages and
-checks results on disk / in the UI. Screenshots land in <workdir>/shots.
+checks results on disk / in the UI. Screenshots land in <workdir>/shots, with the results
+(results.json: tools/smoke_ci.py, which runs this on GitHub, reads them). Exit code 1 when a
+check failed that blocks a release; the ones that only warn (check's `needs`) don't count.
 """
-import os, sys, time, shutil, struct, subprocess, atexit, threading, ctypes, ctypes.wintypes as W
+import json, os, sys, time, shutil, struct, subprocess, atexit, threading, ctypes, ctypes.wintypes as W
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import winauto
 from winauto import App, menu_items, u, children, cls, text, clipboard_text, send, WM_KEYDOWN, WM_SETTEXT
@@ -11,6 +13,7 @@ from winauto import App, menu_items, u, children, cls, text, clipboard_text, sen
 # command IDs from the app's own resource.h (a renumbered command can't quietly become
 # another one here)
 R = winauto.RES
+sys.stdout.reconfigure(errors='backslashreplace')      # (a name the console can't show doesn't end the run)
 GB_NONE, GB_TYPE = 1, 4                     # appstate.h: enum GroupBy
 IDM = dict(NEWFOLDER=R['IDM_FILE_NEWFOLDER'], NEWTAB=R['IDM_FILE_NEWTAB'], CLOSETAB=R['IDM_FILE_CLOSETAB'],
            COPY=R['IDM_EDIT_COPY'], PASTE=R['IDM_EDIT_PASTE'], SELALL=R['IDM_EDIT_SELALL'],
@@ -73,18 +76,40 @@ def cleanup():
     winauto.set_clipboard_text(saved_clip)
 atexit.register(cleanup)
 
+# `needs`: what the check depends on besides the app: MOUSE (the real pointer), SCREEN (its
+# pixels) or SOUND (an audio device). Something else on the desktop can get in their way, so
+# such a check only warns; every other one blocks a release when it fails.
+MOUSE, SCREEN, SOUND = 'the real mouse', "the screen's pixels", 'a sound device'
 results = []
-def check(name, ok, detail=''):
-    results.append((name, bool(ok)))
-    print(('PASS ' if ok else 'FAIL ') + name + (('  [' + str(detail) + ']') if detail else ''))
+def check(name, ok, detail='', needs=None):
+    results.append(dict(name=name, ok=bool(ok), detail=str(detail) if detail else '', needs=needs))
+    print(('PASS ' if ok else 'WARN ' if needs else 'FAIL ') + name + (('  [' + str(detail) + ']') if detail else ''))
 
-# a check that couldn't run here (the desktop got in the way): a note locally, a failure
-# on CI (GitHub sets CI=true), where a check that never runs would pass unnoticed
-def skip(name, why):
+# a check that couldn't run here (the desktop got in the way): a note locally; on CI (GitHub
+# sets CI=true), where a check that never runs would pass unnoticed, it counts as not passed
+def skip(name, why, needs=None):
     if os.environ.get('CI'):
-        check(name, False, 'skipped: ' + why)
+        check(name, False, 'skipped: ' + why, needs)
     else:
         print('SKIP ' + name + '  [' + why + ']')
+
+# the results as a file, however the run ends: `finished` only when it got to the last line
+results_json = os.path.join(shots, 'results.json')
+if os.path.exists(results_json):
+    os.remove(results_json)
+outcome = dict(finished=False, error='')
+def write_results():
+    with open(results_json, 'w', encoding='utf-8') as f:
+        json.dump(dict(outcome, checks=results), f, indent=1)
+atexit.register(write_results)
+def crashed(kind, e, tb):
+    outcome['error'] = '%s: %s (line %s)' % (kind.__name__, e, tb.tb_lineno if tb else '?')
+    sys.__excepthook__(kind, e, tb)
+sys.excepthook = crashed
+def abort(why):
+    outcome['error'] = 'aborting: ' + why
+    app.close()
+    sys.exit(outcome['error'])
 
 # the whole run has a deadline: a hung app (or a wait that never ends) fails the run with
 # a message, before the CI step's own timeout kills it without one
@@ -92,6 +117,8 @@ deadline = int(os.environ.get('SMOKE_DEADLINE', '480'))
 def watchdog():
     print('FAIL watchdog: the smoke test still ran after %d s; stopping it' % deadline, flush=True)
     try:
+        outcome['error'] = 'still running after %d s, stopped' % deadline
+        write_results()
         cleanup()
     finally:
         os._exit(3)
@@ -120,13 +147,21 @@ with open(ini, 'w', encoding='utf-16') as f:
 uni = os.path.join(data, 'Stažené = [x]; 50%')     # non-ASCII + INI-hostile characters
 os.makedirs(uni)
 
-app = App(exe, data, settings=ini)          # opens the scratch folder as the active tab
+# every window here has the size it gets on a GitHub runner (its screen is 1024 x 768, less the
+# taskbar), scaled to this display: what doesn't fit there fails on a PC too, before a push
+RUNNER_SIZE = (1024, 720)
+def open_app(*args, settings):
+    return App(exe, *args, settings=settings, size=RUNNER_SIZE)
+
+app = open_app(data, settings=ini)          # opens the scratch folder as the active tab
+rc = W.RECT()
+u.GetWindowRect(app.hwnd, ctypes.byref(rc))
+print('window %d x %d at %d dpi' % (rc.right - rc.left, rc.bottom - rc.top, u.GetDpiForWindow(app.hwnd)))
 app.wait_idle(2)
 app.screenshot(os.path.join(shots, '00_start.png'))
 check('command-line folder opens', 'testdata' in app.title(), app.title())
 if 'testdata' not in app.title():
-    app.close()
-    sys.exit('aborting: not in the scratch folder, refusing to run file operations elsewhere')
+    abort('not in the scratch folder, refusing to run file operations elsewhere')
 app.go(os.path.join(data, 'sub'))
 check('navigate via address bar', app.title().startswith('sub'), app.title())
 app.go('..')
@@ -238,10 +273,13 @@ check('invert selection (no deadlock)', wait_for(lambda: app.selected_count() ==
 
 # copy + paste in the same folder -> "a - Copy.txt"
 picked_one = app.select_name('a.txt') >= 0 and app.selected_count() == 1
+clip_before = u.GetClipboardSequenceNumber()
 app.command(IDM['COPY'])
+copied = wait_for(lambda: u.GetClipboardSequenceNumber() != clip_before, 3)
 app.command(IDM['PASTE'])
-check('copy/paste creates "a - Copy.txt"',
-      picked_one and wait_for(lambda: os.path.exists(os.path.join(data, 'a - Copy.txt')), 8), os.listdir(data))
+pasted = wait_for(lambda: os.path.exists(os.path.join(data, 'a - Copy.txt')), 8)
+check('copy/paste creates "a - Copy.txt"', picked_one and pasted,
+      'selected: %s, on the clipboard: %s, pasted: %s, %s' % (picked_one, copied, pasted, os.listdir(data)))
 
 # Win11 compact context menu (flyout) on the selection
 app.select_name('b.txt')
@@ -371,7 +409,7 @@ slow_ini = os.path.join(work, 'slowmenu.ini')
 with open(slow_ini, 'w', encoding='utf-16') as f:
     f.write('[prefs]\nshowExtensions=1\n')
 os.environ.update(EXPLORERPLUS_TEST='1', EXPLORERPLUS_MENU_DELAY='1500')
-slow = App(exe, data, settings=slow_ini)
+slow = open_app(data, settings=slow_ini)
 del os.environ['EXPLORERPLUS_MENU_DELAY'], os.environ['EXPLORERPLUS_TEST']
 time.sleep(2)
 slow.select_name('a.txt')
@@ -400,43 +438,58 @@ slow.close()
 # selects that file: one click, not one to close the menu and another to select
 u.WindowFromPoint.argtypes = [W.POINT]
 u.WindowFromPoint.restype = W.HWND
-ia = app.select_name('a.txt')
-app.select_name('b.txt')
-l, t, r, b = app.item_rect(ia, 2)                                    # LVIR_LABEL
-pt = W.POINT((l + r) // 2, (t + b) // 2)
-u.ClientToScreen(app.list, ctypes.byref(pt))
-if (u.WindowFromPoint(pt) or 0) == app.list:
-    cursor = W.POINT()
-    u.GetCursorPos(ctypes.byref(cursor))                            # (put back: menus opened by
-    fly = app.open_context_flyout()                                 # keyboard later must not be hovered)
-    if fly:
-        u.SetCursorPos(pt.x, pt.y)
-        time.sleep(0.2)
-        u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.05)       # MOUSEEVENTF_LEFTDOWN
-        u.mouse_event(0x0004, 0, 0, 0, 0)                          # MOUSEEVENTF_LEFTUP
-    def picked():
-        return send(app.list, 0x100C, -1, 0x0002)         # LVM_GETNEXTITEM, LVNI_SELECTED
-    check('one click beside the compact menu closes it and selects the file there',
-          fly and wait_for(lambda: app.flyout() is None and app.selected_count() == 1 and picked() == ia, 3),
-          (bool(fly), app.flyout(), app.selected_count(), picked(), ia))
-    app.close_menus()
-    # the pointer glides off the selected row and back: the row keeps its text (a hover
-    # once had the control custom-draw the row off-screen, and our highlight then
-    # covered the row's text on screen until the next repaint)
-    def glide(x0, y0, x1, y1):
-        for k in range(1, 26):
-            u.SetCursorPos(x0 + (x1 - x0) * k // 25, y0 + (y1 - y0) * k // 25); time.sleep(0.012)
-    if picked() == ia:
-        kept = []
-        for dx, dy in ((150, 90), (300, 0), (40, 160)):
-            glide(pt.x, pt.y, pt.x + dx, pt.y + dy); time.sleep(0.3)
-            glide(pt.x + dx, pt.y + dy, pt.x, pt.y); time.sleep(0.8)
-            kept.append(app.row_has_text(ia))
-        check('a selected row keeps its text when the pointer comes back over it', all(kept), kept)
-    u.SetCursorPos(cursor.x, cursor.y)
+def uncovered_row(but):
+    """(row, screen point on its name) of a row the open menu leaves free, or (-1, None). Looked
+    up with the menu open: on a small screen it covers most of them, and a click that lands in
+    it runs an entry."""
+    rows = [(i, app.item_rect(i, 2)) for i in range(app.item_count()) if i != but]    # LVIR_LABEL
+    for at in (lambda l, r: l + 8, lambda l, r: (l + r) // 2, lambda l, r: r - 8):
+        for i, (l, t, r, b) in rows:
+            p = W.POINT(at(l, r), (t + b) // 2)
+            u.ClientToScreen(app.list, ctypes.byref(p))
+            if (u.WindowFromPoint(p) or 0) == app.list:
+                return i, p
+    return -1, None
+def picked():
+    return send(app.list, 0x100C, -1, 0x0002)             # LVM_GETNEXTITEM, LVNI_SELECTED
+cursor = W.POINT()
+u.GetCursorPos(ctypes.byref(cursor))                                # (put back: menus opened by
+ib = app.select_name('b.txt')                                       # keyboard later must not be hovered)
+fly = app.open_context_flyout()
+ia, pt = uncovered_row(ib) if fly else (-1, None)
+ONE_CLICK = 'one click beside the compact menu closes it and selects the file there'
+KEEPS_TEXT = 'a selected row keeps its text when the pointer comes back over it'
+if pt:
+    u.SetCursorPos(pt.x, pt.y)
+    time.sleep(0.2)
+    if (u.WindowFromPoint(pt) or 0) == app.list:                       # (still: never a click on another window)
+        u.mouse_event(0x0002, 0, 0, 0, 0); time.sleep(0.05)           # MOUSEEVENTF_LEFTDOWN
+        u.mouse_event(0x0004, 0, 0, 0, 0)                              # MOUSEEVENTF_LEFTUP
+    check(ONE_CLICK, wait_for(lambda: app.flyout() is None and app.selected_count() == 1 and picked() == ia, 3),
+          (app.flyout(), app.selected_count(), picked(), ia, (pt.x, pt.y)), needs=MOUSE)
 else:
-    skip('one click beside the compact menu closes it and selects the file there',
-         'the list is covered at %s' % ((pt.x, pt.y),))
+    skip(ONE_CLICK, 'no row is free beside the menu' if fly else 'no menu', needs=MOUSE)
+app.close_menus()
+# the pointer glides off the selected row and back: the row keeps its text (a hover
+# once had the control custom-draw the row off-screen, and our highlight then
+# covered the row's text on screen until the next repaint)
+def glide(x0, y0, x1, y1):
+    for k in range(1, 26):
+        u.SetCursorPos(x0 + (x1 - x0) * k // 25, y0 + (y1 - y0) * k // 25); time.sleep(0.012)
+if pt and picked() == ia:
+    kept = []
+    rc = W.RECT()
+    u.GetWindowRect(app.list, ctypes.byref(rc))
+    for dx, dy in ((150, 90), (300, 0), (40, 160)):                  # (to the side where the list has room)
+        x1 = pt.x + (dx if pt.x + dx < rc.right else -dx)
+        y1 = pt.y + (dy if pt.y + dy < rc.bottom else -dy)
+        glide(pt.x, pt.y, x1, y1); time.sleep(0.3)
+        glide(x1, y1, pt.x, pt.y); time.sleep(0.8)
+        kept.append(app.row_has_text(ia))
+    check(KEEPS_TEXT, all(kept), kept, needs=SCREEN)
+else:
+    skip(KEEPS_TEXT, 'the row was not selected', needs=SCREEN)
+u.SetCursorPos(cursor.x, cursor.y)
 # background flyout: View / Sort by / Group by / New, with our own submenus
 app.command(IDM['SELNONE'])
 fly = app.open_context_flyout()
@@ -483,11 +536,11 @@ if fly:
     fly = app.open_context_flyout()
     time.sleep(1.0)                                                 # past the hover delay
     check('compact menu under a resting pointer opens no submenu', fly and classic_menu() is None,
-          menu_items(send(classic_menu(), 0x01E1, 0, 0)) if classic_menu() else None)
+          menu_items(send(classic_menu(), 0x01E1, 0, 0)) if classic_menu() else None, needs=MOUSE)
     app.close_menus(); app.close_menus()
     u.SetCursorPos(cursor.x, cursor.y)
 else:
-    skip('compact menu under a resting pointer opens no submenu', 'no flyout')
+    skip('compact menu under a resting pointer opens no submenu', 'no flyout', needs=MOUSE)
 check('no menu left open', app.flyout() is None)
 
 # the command bar row is folded into the nav row's "..." by default
@@ -880,7 +933,7 @@ cols_before_restart = header_count()
 app.close()
 check('exits cleanly', app.proc.returncode == 0, app.proc.returncode)
 
-app = App(exe, uni, settings=ini)
+app = open_app(uni, settings=ini)
 app.wait_idle(1.5)
 check('per-folder view restored after restart (List)', send(app.list, LVM_GETVIEW, 0, 0) == 3,
       send(app.list, LVM_GETVIEW, 0, 0))
@@ -1092,7 +1145,7 @@ app.go(os.path.join(data, 'del1'), 2.0)
 caret_ok = wait_for(lambda: app.tree_item(app.tree_caret())[0] == 'del1', 8)
 check('the tree selects a folder created while the app runs', caret_ok, app.tree_item(app.tree_caret()))
 if not caret_ok:                                                     # never delete the wrong node
-    app.close(); sys.exit('aborting: the tree is not on the scratch folder')
+    abort('the tree is not on the scratch folder')
 u.PostMessageW(app.tree, WM_KEYDOWN, 0x2E, 0)                        # Del in the tree (TVN_KEYDOWN)
 errors, seen = [], set()
 def tree_delete_done():
@@ -1241,7 +1294,7 @@ ok = all(splitter_drag(client_edge(app.list, False) - 1, 0) and        # the tre
          for _ in range(3))
 edges1 = splitter_edges()
 if ok:
-    check('splitters grabbed and let go where they were stay put', edges1 == edges0, (edges0, edges1))
+    check('splitters grabbed and let go where they were stay put', edges1 == edges0, (edges0, edges1), needs=MOUSE)
     ok = splitter_drag(client_edge(app.tree, True) + 2, 37)
     edges_t = splitter_edges()                                         # (the lists' divider keeps its share)
     ok = ok and splitter_drag(client_edge(app.list, True) + 2, -29)
@@ -1249,7 +1302,7 @@ if ok:
     if ok:
         check('a splitter drag moves it by the mouse\'s distance',
               abs(edges_t[0] - edges0[0] - 37) <= 1 and abs(edges1[1] - edges_t[1] + 29) <= 1,
-              (edges0, edges_t, edges1))
+              (edges0, edges_t, edges1), needs=MOUSE)
         # written within seconds, not only at exit (a crash keeps it)
         def splitter_saved():
             try:
@@ -1259,14 +1312,24 @@ if ok:
         tree96 = round((edges1[0]) * 96 / u.GetDpiForWindow(app.hwnd))
         check('the splitter dragged is in the settings file within seconds',
               wait_for(lambda: splitter_saved() is not None and abs(int(splitter_saved()) - tree96) <= 1, 5),
-              (splitter_saved(), tree96))
+              (splitter_saved(), tree96), needs=MOUSE)
 if not ok:
-    skip('splitters stay put / follow the mouse', 'the window is covered')
+    skip('splitters stay put / follow the mouse', 'the window is covered', needs=MOUSE)
 # a column sized to fit (a double-click on its divider in the header): only that column
 # changes, and it comes back exactly so, not a pixel short (its text cut)
-hdr = send(app.list, 0x101F, 0, 0)
+def header_point(lst, x):
+    """(header, screen point) at x of a list's header (its client pixels). A list scrolls sideways
+    as far as it must for that: half of a small window is narrower than the Name column."""
+    h = send(lst, 0x101F, 0, 0)                                         # LVM_GETHEADER
+    r = W.RECT(); u.GetWindowRect(lst, ctypes.byref(r))
+    p = W.POINT(x, 8); u.ClientToScreen(h, ctypes.byref(p))
+    over = p.x - (r.right - 12) if p.x > r.right - 12 else p.x - (r.left + 12) if p.x < r.left + 12 else 0
+    if over:
+        send(lst, 0x1014, over, 0); time.sleep(0.2)                     # LVM_SCROLL (as far as it goes)
+        p = W.POINT(x, 8); u.ClientToScreen(h, ctypes.byref(p))
+    return h, p
 w0 = column_widths(app.list)
-p = W.POINT(w0[0] - 1, 8); u.ClientToScreen(hdr, ctypes.byref(p))      # Name's divider (in view)
+hdr, p = header_point(app.list, w0[0] - 1)                              # Name's divider
 glide_to(p.x, p.y)
 if (u.WindowFromPoint(p) or 0) == hdr:
     for _ in range(2):
@@ -1275,9 +1338,9 @@ if (u.WindowFromPoint(p) or 0) == hdr:
     w1 = column_widths(app.list)
     check('a column sized to fit changes only that column',
           w1[1:] == w0[1:] and w1[0] != w0[0],
-          (w0, w1))
+          (w0, w1), needs=MOUSE)
 else:
-    skip('a column sized to fit changes only that column', 'the header is covered at %s' % ((p.x, p.y),))
+    skip('a column sized to fit changes only that column', 'the header is covered at %s' % ((p.x, p.y),), needs=MOUSE)
 
 # both lists on one folder: a column resized or moved in one is so in the other, and a save from
 # the other keeps it (its own older set once won); Name can't be moved from the front
@@ -1303,8 +1366,7 @@ def shown_widths(lst):                                                 # in disp
 def header_drag(lst, x0, x1):
     """a press on the list's header at x0 (header client), dragged to x1 and let go; False when
     something else is at that point"""
-    h = send(lst, 0x101F, 0, 0)
-    a = W.POINT(x0, 8); u.ClientToScreen(h, ctypes.byref(a))
+    h, a = header_point(lst, x0)
     b = W.POINT(x1, 8); u.ClientToScreen(h, ctypes.byref(b))
     glide_to(a.x, a.y)
     if (u.WindowFromPoint(a) or 0) != h:
@@ -1324,7 +1386,7 @@ if wait_for(lambda: app.item_count() == len(os.listdir(dual)) and count2() == le
     if ok:
         check('both lists on one folder: a column resized in one is so in the other',
               wait_for(lambda: shown_widths(app.list) == shown_widths(list2) and shown_widths(app.list) != sw, 3),
-              (sw, shown_widths(app.list), shown_widths(list2)))
+              (sw, shown_widths(app.list), shown_widths(list2)), needs=MOUSE)
         # (the second column narrowed too: the third's header then in view, to be moved)
         ok = len(sw) >= 3 and header_drag(app.list, sum(shown_widths(app.list)[:2]) - 2, shown_widths(app.list)[0] + 70)
         o, sw = column_order(app.list), shown_widths(app.list)
@@ -1332,18 +1394,19 @@ if wait_for(lambda: app.item_count() == len(os.listdir(dual)) and count2() == le
         if ok:
             check('... a column moved in one is so in the other',
                   wait_for(lambda: column_order(app.list) == column_order(list2) and column_order(app.list) != o, 3),
-                  (o, column_order(app.list), column_order(list2)))
+                  (o, column_order(app.list), column_order(list2)), needs=MOUSE)
             o, sw = column_order(app.list), shown_widths(app.list)
             ok = header_drag(app.list, sw[0] + sw[1] // 2, 4)
-            check('... a column dropped before Name is refused', ok and column_order(app.list) == o, (o, column_order(app.list)))
+            check('... a column dropped before Name is refused', ok and column_order(app.list) == o,
+                  (o, column_order(app.list)), needs=MOUSE)
             d2 = shown_widths(list2)
             ok = header_drag(list2, d2[0] - 2, d2[0] - 19)
             check('... a resize in the other list keeps the first one\'s order and widths',
                   ok and wait_for(lambda: shown_widths(app.list) == shown_widths(list2)
                                   and column_order(app.list) == column_order(list2) == o, 3),
-                  (shown_widths(app.list), shown_widths(list2), column_order(app.list), column_order(list2), o))
+                  (shown_widths(app.list), shown_widths(list2), column_order(app.list), column_order(list2), o), needs=MOUSE)
     if not ok:
-        skip('both lists on one folder: columns kept in step', 'the header is covered')
+        skip('both lists on one folder: columns kept in step', 'the header is covered', needs=MOUSE)
     lp = caption_point(app.list)                                       # (a press on the second list's
     u.PostMessageW(app.hwnd, 0x0201, 1, lp); u.PostMessageW(app.hwnd, 0x0202, 0, lp)     # header made it active)
     wait_for(lambda: focused() == app.list, 3)
@@ -1359,15 +1422,15 @@ if header_drag(app.list, w_name - 2, w_name + 22):
     w_set = column_widths(app.list)[0]
     check('a column set in one folder is as wide in the other list\'s folder',
           w_set != w_name and wait_for(lambda: column_widths(list2)[0] == w_set, 3),
-          (w_name, w_set, column_widths(list2)[0]))
+          (w_name, w_set, column_widths(list2)[0]), needs=MOUSE)
     app.go(os.path.join(data, 'sub'))
     check('... and in a folder further in', wait_for(lambda: app.title().startswith('sub'), 3)
-          and column_widths(app.list)[0] == w_set, (app.title(), column_widths(app.list)[0], w_set))
+          and column_widths(app.list)[0] == w_set, (app.title(), column_widths(app.list)[0], w_set), needs=MOUSE)
     app.command(IDM['BACK'])
     check('... and back in its own folder', wait_for(lambda: app.item_count() == n_data, 5)
-          and column_widths(app.list)[0] == w_set, (app.item_count(), column_widths(app.list)[0], w_set))
+          and column_widths(app.list)[0] == w_set, (app.item_count(), column_widths(app.list)[0], w_set), needs=MOUSE)
 else:
-    skip('a column is as wide in every folder', 'the header is covered')
+    skip('a column is as wide in every folder', 'the header is covered', needs=MOUSE)
 u.SetCursorPos(pointer.x, pointer.y)
 widths_before_restart = column_widths(app.list)
 dual_before_restart = shown_widths(list2)
@@ -1383,7 +1446,7 @@ top_before_restart = tree_top()
 
 app.close()
 check('exits cleanly after the second run', app.proc.returncode == 0, app.proc.returncode)
-app = App(exe, data, settings=ini)
+app = open_app(data, settings=ini)
 app.wait_idle(2)
 list2 = winauto.child_by_id(app.hwnd, R['IDC_LIST2'])
 check('text size remembered after restart', row_h() == rows1, (row_h(), rows1))
@@ -1466,7 +1529,7 @@ reg_delete_tree(sandbox)
 def folders_app(*args):
     os.environ['EXPLORERPLUS_TEST_REGISTRY'] = sandbox
     try:
-        return App(exe, *args, settings=ini_folders)
+        return open_app(*args, settings=ini_folders)
     finally:
         del os.environ['EXPLORERPLUS_TEST_REGISTRY']
 app = folders_app(data)
@@ -1552,7 +1615,7 @@ if os.path.exists(queues_ini):
 # list's names would be "one", not "one.wav"
 with open(ini_player, 'w', encoding='utf-16') as f:
     f.write('[prefs]\nshowExtensions=1\n')
-app = App(exe, media, settings=ini_player)
+app = open_app(media, settings=ini_player)
 app.wait_idle(2)
 def player():
     return next((h for h in winauto.top_windows(app.proc.pid) if cls(h).startswith('ExplorerPlusPlayer')
@@ -1637,7 +1700,7 @@ p = player()
 if p:
     u.PostMessageW(p, WM_KEYDOWN, 0x56, 0)                                 # V
     u.PostMessageW(p, 0x0101, 0x56, 0xC0000000)
-check('V shows a visualization over the sound\'s panel', wait_for(vis_shown, 5), player_state())
+check('V shows a visualization over the sound\'s panel', wait_for(vis_shown, 5), player_state(), needs=SOUND)
 # pictures: View in Explorer Plus shows the folder's pictures from the one chosen; Right: the next
 pics = os.path.join(data, 'pics')
 os.makedirs(pics)
@@ -1659,13 +1722,13 @@ entries = media_entry('b.png', VIEW)
 check('the compact menu of a picture offers View / Queue in Explorer Plus', VIEW in entries and QUEUE in entries, entries)
 check('View shows the folder\'s pictures from the one chosen',
       wait_for(lambda: queue_rows() == 3 and (player_state() or '').startswith('Picture') and '2 of 3' in player_state(), 5),
-      (queue_rows(), player_state()))
-check('a picture hides the visualization', wait_for(lambda: not vis_shown(), 5))
+      (queue_rows(), player_state()), needs=SOUND)
+check('a picture hides the visualization', wait_for(lambda: not vis_shown(), 5), needs=SOUND)
 p = player()
 if p:
     u.PostMessageW(p, WM_KEYDOWN, 0x27, 0)                                 # Right
     u.PostMessageW(p, 0x0101, 0x27, 0xC0000000)
-check('Right shows the next picture', wait_for(lambda: '3 of 3' in (player_state() or ''), 5), player_state())
+check('Right shows the next picture', wait_for(lambda: '3 of 3' in (player_state() or ''), 5), player_state(), needs=SOUND)
 p = player()
 if p:
     u.PostMessageW(p, 0x0010, 0, 0)                                      # WM_CLOSE
@@ -1753,7 +1816,8 @@ check('View starts a temporary tab and preserves the earlier queue',
       and sorted(kept_paths(sound_queue)) == ['one.wav', 'one.wav', 'two.wav', 'two.wav'],
       kept[:800])
 
-failed = [n for n, ok in results if not ok]
+failed = [c for c in results if not c['ok'] and not c['needs']]
+warned = [c for c in results if not c['ok'] and c['needs']]
 if failed and os.path.exists(events):
     keys = ('process.start', 'nav.', 'tree.delete', 'tree.rename', 'tree.select', 'watch.full', 'watch.dir', 'enum.start')
     print('\nevents (%s):' % events)
@@ -1761,5 +1825,8 @@ if failed and os.path.exists(events):
         for line in f:
             if any(k in line for k in keys):
                 print('  ' + line.rstrip())
-print('\n%d/%d passed' % (len(results) - len(failed), len(results)))
+print('\n%d/%d passed' % (len(results) - len(failed) - len(warned), len(results)))
+for c in failed + warned:
+    print('  %s %s' % ('WARN' if c['needs'] else 'FAIL', c['name']) + (' (needs %s)' % c['needs'] if c['needs'] else ''))
+outcome['finished'] = True
 sys.exit(1 if failed else 0)

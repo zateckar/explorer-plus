@@ -312,7 +312,7 @@ pwsh tools/package.ps1 -Version 1.2.0     # -> dist/explorer-plus-1.2.0-win-x64.
 
 ```powershell
 ctest --test-dir build --output-on-failure                          # unit tests (INI, command line, play queue, kept queues, text files)
-python -I tools/smoke_test.py build\explorer-plus.exe build\smoke   # GUI smoke test
+python -I tools/smoke_test.py build\explorer-plus.exe build\smoke   # GUI smoke test (uses the mouse for a few seconds)
 python -I tools/perf.py build\explorer-plus.exe build\perf 5         # startup / 30k files / scroll / sort / views / resize
 python -I tools/startup.py build\explorer-plus.exe build\startup 7     # startup as seen: main window, Notepad (and its tabs), player
 python -I tools/sync_test.py build\explorer-plus.exe build\synctest  # three devices syncing through the agents
@@ -333,14 +333,23 @@ Next to its screenshots it keeps the app's event log (`shots\events.log`); on a 
 it prints the navigation and watcher events from it.
 Keep the work folder out of hidden folders (e.g. `%TEMP%` is under the hidden AppData):
 the navigation pane checks need it to show up in the tree. A run that takes longer than
-`SMOKE_DEADLINE` seconds (default 480) is stopped and fails; with `CI` set, a check
-skipped because the desktop got in the way fails too.
+`SMOKE_DEADLINE` seconds (default 480) is stopped and fails.
+
+Its windows have the size they get on a GitHub runner (1024 x 720 at 96 dpi, scaled to your
+display), so what doesn't fit there fails on your PC too. A check that needs the real mouse,
+the screen's pixels or a sound device only warns (`needs=` in the script); any other one that
+fails blocks a release. With `CI` set, a check that was skipped counts as not passed.
+
+GitHub runs it through `tools/smoke_ci.py`: when a blocking check fails, the whole test runs
+once more, and only a check that passed in neither run fails the build. Failures and warnings
+are listed on the build's page, with the details; the screenshots of each run are in the
+`smoke-shots` artifact.
 
 ## Releases
 
 `.github/workflows/build.yml` builds, tests (unit + smoke) and packages every push and
-pull request (artifact on the run). Every build of `main` that passes the tests is
-published as a GitHub release, nothing to do by hand:
+pull request (artifact on the run). Every build of `main` that passes the tests (warnings
+don't count) is published as a GitHub release, nothing to do by hand:
 
 - version: the date of the commit built (UTC) and the CI run number, e.g.
   `2026.10.10.57`, tag `v2026.10.10.57` (also in the exe's Properties → Details);

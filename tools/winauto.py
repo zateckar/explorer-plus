@@ -208,7 +208,7 @@ class App:
     IDC_TREE, IDC_LIST, IDC_ADDRESS, IDC_SEARCH, IDC_STATUS = (RES[n] for n in (
         'IDC_TREE', 'IDC_LIST', 'IDC_ADDRESS', 'IDC_SEARCH', 'IDC_STATUS'))
 
-    def __init__(self, exe, *args, settings=None):
+    def __init__(self, exe, *args, settings=None, size=None):
         env = dict(os.environ)
         if settings:
             env['EXPLORERPLUS_SETTINGS'] = settings   # never touch the user's settings.ini
@@ -239,6 +239,19 @@ class App:
             time.sleep(0.25)
         else:
             raise RuntimeError('main window controls not found')
+        if size:
+            self.fit(*size)
+
+    def fit(self, w96, h96):
+        """Give the window this size (in 96 dpi pixels, no larger than the screen's work area), at
+        the work area's bottom left: menus find as little room below it as on a small screen."""
+        rc = W.RECT()
+        u.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0)                 # SPI_GETWORKAREA
+        dpi = u.GetDpiForWindow(self.hwnd)
+        w = min(w96 * dpi // 96, rc.right - rc.left)
+        h = min(h96 * dpi // 96, rc.bottom - rc.top)
+        u.SetWindowPos(self.hwnd, None, rc.left, rc.bottom - h, w, h, 0x0014)    # SWP_NOZORDER | SWP_NOACTIVATE
+        time.sleep(0.3)
 
     def wait_idle(self, t=1.5):
         time.sleep(t)
