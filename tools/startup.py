@@ -178,20 +178,13 @@ def nothing(ini):
 
 
 def notepad_session(ini):
-    # the tabs opened (one process, the others handed to it), then closed: kept as a session
-    env = dict(os.environ)
-    env['EXPLORERPLUS_SETTINGS'] = ini
-    p = subprocess.Popen([exe, '--notepad', tabs[0]], env=env)
-    h = None
-    for _ in range(400):
-        h = app_window(p.pid, 'ExplorerPlusNotepad')
-        if h:
-            break
-        time.sleep(0.025)
-    for t in tabs[1:]:
-        subprocess.run([exe, '--notepad', t], env=env, timeout=30)
-    time.sleep(1.5)
-    close(p, h)
+    # Merely opening the files no longer keeps them across restarts.
+    folder = os.path.join(os.path.dirname(ini), 'Notepad')
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, 'session.ini'), 'w', encoding='utf-16') as f:
+        f.write('[notepad]\nactive=%d\n' % (len(tabs) - 1))
+        for i, path in enumerate(tabs, 1):
+            f.write('[tab%d]\npath=%s\npinned=1\n' % (i, path))
 
 
 def player_queue(ini):

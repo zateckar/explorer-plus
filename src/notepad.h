@@ -1,8 +1,8 @@
 #pragma once
 #include "appstate.h"
 
-// The Notepad: a window of its own with text files in tabs (new ones, Untitled, too). Its tabs
-// are kept as they are, unsaved text included, while it is closed: it opens again with them.
+// The Notepad: a window of its own with text files in tabs (new ones, Untitled, too).
+// Pinned and edited tabs reopen with the window, including any unsaved text.
 // One per desktop session: a process without one hands the files to the process that has it.
 
 // the window (its tabs as left), with `files` opened in tabs

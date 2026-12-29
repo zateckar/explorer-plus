@@ -281,6 +281,13 @@ std::string text_encode(const std::wstring& text, TextEncoding enc, LineEnding e
 // ------------------------------------------------------------------
 // the remembered tabs: an INI document ([notepad], then [tab1], [tab2], ...)
 // ------------------------------------------------------------------
+void NoteSession::remember(NoteTabState tab, bool atOrBeforeActive) {
+    if (tab.dirty) tab.edited = true;       // older sessions only recorded unsaved edits
+    if (!tab.pinned && !tab.edited) return;
+    if (atOrBeforeActive) active = (int)tabs.size();
+    tabs.push_back(std::move(tab));
+}
+
 std::wstring note_session_serialize(const NoteSession& s) {
     IniDoc d;
     const wchar_t* m = L"notepad";
@@ -301,6 +308,8 @@ std::wstring note_session_serialize(const NoteSession& s) {
         if (!t.cache.empty()) d.set(sec, L"cache", t.cache);
         if (t.untitled) d.set(sec, L"untitled", std::to_wstring(t.untitled));
         d.set(sec, L"dirty", t.dirty ? L"1" : L"0");
+        if (t.pinned) d.set(sec, L"pinned", L"1");
+        if (t.edited) d.set(sec, L"edited", L"1");
         d.set(sec, L"encoding", std::to_wstring((int)t.enc));
         d.set(sec, L"lineEnding", std::to_wstring((int)t.eol));
         d.set(sec, L"selection", std::to_wstring(t.selStart) + L"," + std::to_wstring(t.selEnd));
@@ -341,6 +350,7 @@ NoteSession note_session_parse(const std::wstring& text) {
         s.x = x; s.y = y; s.w = w; s.h = h;
         s.maximized = mx != 0;
     }
+    int active = num(L"notepad", L"active", 0);
     for (int i = 1; i < 10000; ++i) {
         std::wstring sec = L"tab" + std::to_wstring(i);
         if (!d.find(sec)) break;
@@ -349,6 +359,8 @@ NoteSession note_session_parse(const std::wstring& text) {
         t.cache = str(sec, L"cache");
         t.untitled = std::max(0, num(sec, L"untitled", 0));
         t.dirty = num(sec, L"dirty", 0) != 0;
+        t.pinned = num(sec, L"pinned", 0) != 0;
+        t.edited = num(sec, L"edited", 0) != 0;
         t.enc = (TextEncoding)std::clamp(num(sec, L"encoding", 0), 0, (int)TextEncoding::Count - 1);
         t.eol = (LineEnding)std::clamp(num(sec, L"lineEnding", 0), 0, (int)LineEnding::Count - 1);
         int a = 0, b = 0;
@@ -366,9 +378,8 @@ NoteSession note_session_parse(const std::wstring& text) {
         t.badUtf8 = num(sec, L"badUtf8", 0) != 0;
         // (a tab with neither a file nor kept text has nothing to show)
         if (t.path.empty() && t.cache.empty() && !t.untitled) continue;
-        s.tabs.push_back(std::move(t));
+        s.remember(std::move(t), i - 1 <= active);
     }
-    s.active = s.tabs.empty() ? 0 : std::clamp(num(L"notepad", L"active", 0), 0, (int)s.tabs.size() - 1);
     return s;
 }
 

@@ -456,12 +456,12 @@ static void text_reopen() {
 
 static void note_sessions() {
     NoteSession s;
-    s.active = 1;
     s.wrap = false;
     s.lineNumbers = false;
     s.whitespace = true;
     s.x = -8; s.y = 20; s.w = 900; s.h = 600; s.maximized = true;
     NoteTabState a;
+    a.pinned = true;
     a.zoom = 150;
     a.path = L"C:\\Users\\me\\to do = list.txt";
     a.enc = TextEncoding::Utf16Be;
@@ -475,13 +475,21 @@ static void note_sessions() {
     b.cache = L"note-1.txt";
     b.lossy = b.mixedEol = true;
     b.bom = false;
-    s.tabs = { a, b };
-    NoteSession r = note_session_parse(note_session_serialize(s));
+    NoteTabState viewed;
+    viewed.path = L"viewed.txt";
+    s.remember(viewed, true);
+    s.remember(a, true);
+    s.remember(viewed, true);
+    s.remember(b, true);
+    std::wstring ini = note_session_serialize(s);
+    CHECK(ini.find(viewed.path) == std::wstring::npos);
+    NoteSession r = note_session_parse(ini);
     CHECK(r.active == 1 && !r.wrap && r.statusBar && !r.lineNumbers && r.whitespace);
     CHECK(r.x == -8 && r.y == 20 && r.w == 900 && r.h == 600 && r.maximized);
     CHECK(r.tabs.size() == 2);
     if (r.tabs.size() == 2) {
         CHECK_EQ(r.tabs[0].path, a.path);
+        CHECK(r.tabs[0].pinned && !r.tabs[0].edited && !r.tabs[1].pinned && r.tabs[1].edited);
         CHECK(r.tabs[0].zoom == 150 && r.tabs[1].zoom == 100);
         CHECK(r.tabs[0].enc == TextEncoding::Utf16Be && r.tabs[0].eol == LineEnding::Lf && !r.tabs[0].dirty);
         CHECK(r.tabs[0].selStart == 3 && r.tabs[0].selEnd == 7 && r.tabs[0].top == 12 && r.tabs[0].fileTime == a.fileTime);
@@ -491,13 +499,30 @@ static void note_sessions() {
         CHECK(r.tabs[1].lossy && r.tabs[1].mixedEol && !r.tabs[1].bom);
         CHECK_EQ(r.tabs[1].cache, L"note-1.txt");
     }
+    // Saving clears dirty, but the edit still counts. Unpinning a viewed file drops it.
+    NoteTabState saved;
+    saved.path = L"saved.txt";
+    saved.edited = true;
+    a.pinned = false;
+    s = {};
+    s.remember(a, true);
+    s.remember(saved, true);
+    s.remember(viewed, true);               // active: falls back to saved, before it
+    s.remember(b, false);
+    r = note_session_parse(note_session_serialize(s));
+    CHECK(r.tabs.size() == 2 && r.active == 0);
+    if (!r.tabs.empty()) CHECK(r.tabs[0].path == saved.path && r.tabs[0].edited && !r.tabs[0].dirty);
     // nothing, or nonsense: defaults
     r = note_session_parse(L"");
     CHECK(r.tabs.empty() && r.wrap && r.statusBar && r.lineNumbers && !r.whitespace && r.w == 0);
-    // (a session from before: the window's zoom is each tab's)
-    r = note_session_parse(L"[notepad]\r\nactive=9\r\nzoom=9999\r\n[tab1]\r\nencoding=77\r\n[tab2]\r\npath=a.txt\r\n[tab3]\r\npath=b.txt\r\nzoom=80\r\n");
+    // Older sessions: only unsaved edits can be identified. Keep their text and zoom.
+    r = note_session_parse(L"[notepad]\r\nactive=9\r\nzoom=9999\r\n[tab1]\r\nencoding=77\r\n[tab2]\r\npath=viewed.txt\r\n"
+                           L"[tab3]\r\npath=a.txt\r\ndirty=1\r\ncache=note-a.txt\r\n[tab4]\r\nuntitled=1\r\ndirty=1\r\ncache=note-b.txt\r\nzoom=80\r\n");
     CHECK(r.tabs.size() == 2 && r.active == 1);
-    if (r.tabs.size() == 2) CHECK(r.tabs[0].zoom == 500 && r.tabs[1].zoom == 80);
+    if (r.tabs.size() == 2) {
+        CHECK(r.tabs[0].zoom == 500 && r.tabs[1].zoom == 80);
+        CHECK(r.tabs[0].edited && r.tabs[0].cache == L"note-a.txt" && r.tabs[1].edited && r.tabs[1].untitled);
+    }
 }
 
 // saving a text: in its place, nothing else beside it touched, nothing left behind

@@ -52,6 +52,8 @@ struct NoteTabState {
     std::wstring cache;             // the file in the notes folder with its unsaved text; empty: none
     int untitled = 0;               // "Untitled N" (no file)
     bool dirty = false;             // changed since its file was read or saved
+    bool pinned = false;
+    bool edited = false;            // stays true after saving, until the tab is closed
     TextEncoding enc = TextEncoding::Utf8;
     LineEnding eol = LineEnding::CrLf;
     int selStart = 0, selEnd = 0;   // the caret and selection
@@ -70,6 +72,8 @@ struct NoteSession {
     bool lineNumbers = true, whitespace = false;
     int x = 0, y = 0, w = 0, h = 0; // the window (w 0: never placed)
     bool maximized = false;
+    // Add in tab order, keeping the active tab or its nearest retained predecessor.
+    void remember(NoteTabState tab, bool atOrBeforeActive);
 };
 std::wstring note_session_serialize(const NoteSession& s);
 NoteSession note_session_parse(const std::wstring& text);

@@ -68,7 +68,7 @@ enum Cmd : UINT {
     CMD_CLOSEOTHERS, CMD_CLOSERIGHT, CMD_COPYPATH, CMD_SHOWFILE,
     CMD_DUPLINE, CMD_DELLINE, CMD_LINEUP, CMD_LINEDOWN, CMD_SORTASC, CMD_SORTDESC, CMD_REVERSE, CMD_UNIQUE,
     CMD_NOEMPTY, CMD_TRIM, CMD_JOIN, CMD_UPPER, CMD_LOWER, CMD_TITLE, CMD_B64ENC, CMD_B64DEC, CMD_URLENC, CMD_URLDEC,
-    CMD_FORMAT, CMD_COMPACT,
+    CMD_FORMAT, CMD_COMPACT, CMD_PIN,
     CMD_ENC = 200,                          // + TextEncoding
     CMD_EOL = 220,                          // + LineEnding
     CMD_LANGAUTO = 239, CMD_LANG = 240,     // + Lang (24 of them)
@@ -90,6 +90,7 @@ struct Tab {
     TextEncoding enc = TextEncoding::Utf8;
     LineEnding eol = LineEnding::CrLf;
     bool dirty = false;                     // changed since read or saved
+    bool pinned = false, edited = false;    // keep the tab across restarts, even after saving
     std::wstring cache;                     // the file with its unsaved text, in the notes folder
     bool cacheStale = false;                // changed since that was written
     ULONGLONG fileTime = 0;                 // its file's write time when read or saved
@@ -1233,7 +1234,7 @@ void invalidate_status(Notepad& n) {
 }
 
 void set_dirty(Notepad& n, Tab& t, bool on) {
-    if (on) t.cacheStale = true;
+    if (on) t.edited = t.cacheStale = true;
     if (t.dirty == on) return;
     t.dirty = on;
     update_title(n);
@@ -1376,7 +1377,7 @@ Tab* new_untitled(Notepad& n) {
     return t;
 }
 
-bool untouched(Tab& t) { return t.path.empty() && !t.dirty && text_length(t.edit) == 0; }
+bool untouched(Tab& t) { return t.path.empty() && !t.pinned && !t.edited && !t.dirty && text_length(t.edit) == 0; }
 
 void drop_tab(Notepad& n, int i) {
     Tab& t = *n.tabs[i];
@@ -1819,6 +1820,8 @@ NoteTabState tab_state(Tab& t) {
     st.path = t.path;
     st.untitled = t.path.empty() ? 1 : 0;
     st.dirty = t.dirty;
+    st.pinned = t.pinned;
+    st.edited = t.edited;
     st.enc = t.enc;
     st.eol = t.eol;
     st.fileTime = t.fileTime;
@@ -1849,7 +1852,6 @@ bool keep_snapshot(Notepad& n, std::vector<KeepJob>& jobs) {
     }
     if (failed) keep_mark_stale(n);
     NoteSession s;
-    s.active = std::max(0, n.active);
     s.wrap = n.wrap;
     s.statusBar = n.statusBar;
     s.lineNumbers = n.lineNumbers;
@@ -1864,8 +1866,8 @@ bool keep_snapshot(Notepad& n, std::vector<KeepJob>& jobs) {
         s.maximized = wp.showCmd == SW_SHOWMAXIMIZED || (wp.showCmd == SW_SHOWMINIMIZED && (wp.flags & WPF_RESTORETOMAXIMIZED));
     }
     bool ok = true;
-    for (auto& tp : n.tabs) {
-        Tab& t = *tp;
+    for (int i = 0; i < (int)n.tabs.size(); ++i) {
+        Tab& t = *n.tabs[i];
         NoteTabState st = tab_state(t);
         if (t.dirty) {
             if (t.cache.empty()) {
@@ -1889,7 +1891,7 @@ bool keep_snapshot(Notepad& n, std::vector<KeepJob>& jobs) {
             keep_forget(dir + L"\\" + t.cache);      // (gone: nothing to keep)
             t.cache.clear();
         }
-        s.tabs.push_back(std::move(st));
+        s.remember(std::move(st), i <= n.active);
     }
     for (auto& st : n.unread) s.tabs.push_back(st);         // (as they were: tried again next time too)
     KeepJob sj;
@@ -1945,6 +1947,8 @@ Tab* restore_tab(Notepad& n, const NoteTabState& st, TextFile& f, bool kept) {
     Tab* t = add_tab(n, (int)n.tabs.size());
     if (!t) return nullptr;
     t->path = st.path;
+    t->pinned = st.pinned;
+    t->edited = st.edited;
     t->enc = f.enc;
     t->eol = f.eol;
     t->langChosen = !st.syntax.empty();
@@ -1989,6 +1993,8 @@ Tab* defer_tab(Notepad& n, const NoteTabState& st, bool kept) {
     Tab* t = add_tab(n, (int)n.tabs.size());
     if (!t) return nullptr;
     t->path = st.path;
+    t->pinned = st.pinned;
+    t->edited = st.edited;
     t->enc = st.enc;
     t->eol = st.eol;
     t->langChosen = !st.syntax.empty();
@@ -2696,6 +2702,8 @@ void tab_menu(Notepad& n, int i, POINT screen) {
     Tab& t = *n.tabs[i];
     HMENU m = CreatePopupMenu();
     bool file = !t.path.empty();
+    AppendMenuW(m, MF_STRING, CMD_PIN, t.pinned ? L"Unpin tab" : L"Pin tab");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, CMD_CLOSETAB, L"Close tab\tCtrl+W");
     AppendMenuW(m, MF_STRING | (n.tabs.size() > 1 ? 0 : MF_GRAYED), CMD_CLOSEOTHERS, L"Close other tabs");
     AppendMenuW(m, MF_STRING | (i + 1 < (int)n.tabs.size() ? 0 : MF_GRAYED), CMD_CLOSERIGHT, L"Close tabs to the right");
@@ -2704,6 +2712,11 @@ void tab_menu(Notepad& n, int i, POINT screen) {
     AppendMenuW(m, MF_STRING | (file ? 0 : MF_GRAYED), CMD_SHOWFILE, L"Open file location");
     UINT id = track(n, m, screen);
     switch (id) {
+        case CMD_PIN:
+            t.pinned = !t.pinned;
+            invalidate_row(n);
+            keep_soon(n);
+            break;
         case CMD_CLOSETAB: close_tab(n, i); break;
         case CMD_CLOSEOTHERS:
             for (int k = (int)n.tabs.size() - 1; k >= 0; --k)
@@ -3126,6 +3139,11 @@ void paint(Notepad& n) {
         }
         RECT cr = close_rect(n, i);
         RECT tr{ r.left + px(n, 12), r.top, cr.left - px(n, 4), r.bottom - (act ? 0 : px(n, 2)) };
+        if (t.pinned) {
+            RECT pin{ tr.left, tr.top, tr.left + px(n, 16), tr.bottom };
+            glyph(n, dc, L'\xE718', pin, act ? c.accent : c.textSecondary);
+            tr.left = pin.right + px(n, 6);
+        }
         std::wstring name = tab_name(t);
         SetTextColor(dc, act ? c.text : c.textSecondary);
         DrawTextW(dc, name.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);

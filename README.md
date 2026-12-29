@@ -60,8 +60,10 @@ File Explorer while starting in well under 100 ms.
   Bin, This PC, libraries); `explorer.exe <folder>` still opens File Explorer. For your account
   only; unticking it removes everything it wrote. Untick it before deleting Explorer Plus
   (a moved exe is followed on its next start).
-- **Notepad** (its button beside Refresh, or "Edit in Explorer Plus" on any file): text files in tabs, as
-  in Windows 11, kept with unsaved text across restarts. Keeps each file's encoding and line
+- **Notepad** (its button beside Refresh, or "Edit in Explorer Plus" on any file): only pinned
+  tabs and tabs you've edited reopen after a restart. Right-click a tab and choose **Pin tab**
+  to keep a file you've only viewed. Edited tabs stay until you close them, even after saving.
+  Notepad restores unsaved text and keeps each file's encoding and line
   endings; find and replace, go to line, word wrap, zoom; syntax colours for some 25
   languages; JSON / XML formatting; line tools (duplicate, move, sort, remove duplicates,
   join) and case / Base64 / URL conversion; double-click marks a word everywhere. Files up
@@ -263,7 +265,7 @@ updateCheck=1
 ```
 
 `[tree]` caches the Quick access pins so they show instantly; it is rewritten
-automatically. The Notepad keeps its tabs in `Notepad\session.ini` beside the settings file,
+automatically. Notepad keeps pinned and edited tabs in `Notepad\session.ini` beside the settings file,
 and each tab's unsaved text in a `note-*.txt` (UTF-16) there; the player keeps its queues in
 `Player\queues.ini`. Sync folders are in `Sync\pairs.ini` (their state in `Sync\pairs\`),
 the passwords' database file in `Passwords.ini` (`file=`). The passkey package's files are in
